@@ -213,20 +213,48 @@ class HealthIdEngine:
         return round(weighted_sum / weight_total, 4)
 
     def _critical_safety_flags(self, event: HealthEvent) -> list[str]:
+        """Критические safety-сигналы по research-порогам.
+
+        ВНИМАНИЕ: это research-пороги, не диагноз.
+        Пороги в config: safety.critical_thresholds.
+        """
         flags: list[str] = []
         by_name = {m.name: m.value for m in event.measurements}
-        # temperature вне valid
+        thr = self.cfg.get("safety", {}).get("critical_thresholds", {})
+
         t = by_name.get("temperature")
-        if t is not None:
-            cfg = self.features_cfg["temperature"]
-            if not (cfg["valid_min"] <= t <= cfg["valid_max"]):
-                flags.append("temperature_out_of_range")
-        # spo2 ниже valid_min
+        if t is not None and "temperature" in thr:
+            if t > thr["temperature"]["high"]:
+                flags.append("temperature_above_38_5")
+            elif t < thr["temperature"]["low"]:
+                flags.append("temperature_below_35_5")
+
         spo2 = by_name.get("spo2")
-        if spo2 is not None:
-            cfg = self.features_cfg["spo2"]
-            if spo2 < cfg["valid_min"]:
-                flags.append("spo2_below_valid")
+        if spo2 is not None and "spo2" in thr:
+            if spo2 < thr["spo2"]["low"]:
+                flags.append("spo2_below_90")
+
+        hr = by_name.get("heart_rate")
+        if hr is not None and "heart_rate" in thr:
+            if hr > thr["heart_rate"]["high"]:
+                flags.append("heart_rate_above_150")
+            elif hr < thr["heart_rate"]["low"]:
+                flags.append("heart_rate_below_40")
+
+        bps = by_name.get("blood_pressure_systolic")
+        if bps is not None and "blood_pressure_systolic" in thr:
+            if bps > thr["blood_pressure_systolic"]["high"]:
+                flags.append("bp_systolic_above_180")
+            elif bps < thr["blood_pressure_systolic"]["low"]:
+                flags.append("bp_systolic_below_80")
+
+        bpd = by_name.get("blood_pressure_diastolic")
+        if bpd is not None and "blood_pressure_diastolic" in thr:
+            if bpd > thr["blood_pressure_diastolic"]["high"]:
+                flags.append("bp_diastolic_above_120")
+            elif bpd < thr["blood_pressure_diastolic"]["low"]:
+                flags.append("bp_diastolic_below_40")
+
         return flags
 
     def _acute_deviation(self, value: float, bl: Baseline) -> bool:

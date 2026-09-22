@@ -57,7 +57,7 @@ def test_critical_temperature_override() -> None:
     r = engine.calculate(ev)
     assert r.safety["status"] == "critical"
     assert r.safety["operational_status"] == "not_allowed_for_automation"
-    assert "temperature_out_of_range" in r.safety["flags"]
+    assert "temperature_above_38_5" in r.safety["flags"]
 
 
 def test_acute_deviation_flag() -> None:
@@ -83,3 +83,50 @@ def test_acute_deviation_flag() -> None:
     r = engine.calculate(ev, history=history)
     codes = {f.code for f in r.research_flags if f.active}
     assert "acute_deviation" in codes
+
+
+def test_safety_override_high_temperature() -> None:
+    """41°C + SpO2 80% должны триггерить critical."""
+    engine = HealthIdEngine()
+    ev = _event([
+        _m("heart_rate", 100, "bpm"),
+        _m("blood_pressure_systolic", 120, "mmHg"),
+        _m("blood_pressure_diastolic", 80, "mmHg"),
+        _m("temperature", 41.0, "celsius"),
+        _m("spo2", 80, "percent"),
+    ])
+    r = engine.calculate(ev)
+    assert r.safety["status"] == "critical"
+    assert r.safety["operational_status"] == "not_allowed_for_automation"
+    assert "temperature_above_38_5" in r.safety["flags"]
+    assert "spo2_below_90" in r.safety["flags"]
+
+
+def test_safety_override_high_heart_rate() -> None:
+    """Пульс 200 — критический."""
+    engine = HealthIdEngine()
+    ev = _event([
+        _m("heart_rate", 200, "bpm"),
+        _m("blood_pressure_systolic", 120, "mmHg"),
+        _m("blood_pressure_diastolic", 80, "mmHg"),
+        _m("temperature", 36.6, "celsius"),
+        _m("spo2", 98, "percent"),
+    ])
+    r = engine.calculate(ev)
+    assert r.safety["status"] == "critical"
+    assert "heart_rate_above_150" in r.safety["flags"]
+
+
+def test_safety_no_flag_for_normal() -> None:
+    """Нормальные значения — не критично."""
+    engine = HealthIdEngine()
+    ev = _event([
+        _m("heart_rate", 72, "bpm"),
+        _m("blood_pressure_systolic", 120, "mmHg"),
+        _m("blood_pressure_diastolic", 80, "mmHg"),
+        _m("temperature", 36.6, "celsius"),
+        _m("spo2", 98, "percent"),
+    ])
+    r = engine.calculate(ev)
+    assert r.safety["status"] == "no_critical_signal"
+    assert r.safety["flags"] == []
