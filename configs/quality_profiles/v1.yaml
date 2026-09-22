@@ -1,0 +1,47 @@
+profile_version: quality_v1.0.0
+calibration_ref: quality_v1
+
+checks:
+  confidence:
+    enabled: true
+    threshold: 0.80
+    unit: score
+  artifact_ratio:
+    enabled: true
+    threshold: 0.20
+    unit: ratio
+  completeness:
+    enabled: true
+    threshold: 0.70
+    unit: ratio
+
+# Физические границы значений. Не клиническая норма.
+value_ranges:
+  heart_rate:
+    valid_min: 20
+    valid_max: 250
+    unit: bpm
+  blood_pressure_systolic:
+    valid_min: 40
+    valid_max: 300
+    unit: mmHg
+  blood_pressure_diastolic:
+    valid_min: 20
+    valid_max: 200
+    unit: mmHg
+  temperature:
+    valid_min: 30.0
+    valid_max: 45.0
+    unit: celsius
+  spo2:
+    valid_min: 50
+    valid_max: 100
+    unit: percent
+
+# Признаки, которые ожидаем в идеальном профиле
+expected_features:
+  - heart_rate
+  - blood_pressure_systolic
+  - blood_pressure_diastolic
+  - temperature
+  - spo2

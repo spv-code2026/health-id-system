@@ -1,0 +1,40 @@
+__pycache__/
+*.pyc
+.env
+.venv/
+.pytest_cache/
+data/synthetic/*.local.json
+
+# Внешние реальные данные — НИКОГДА не коммитить
+data/external_mount/*
+!data/external_mount/connection.md
+datasets/
+*.mp4
+*.avi
+*.mov
+*.zip
+
+# Защита от утечек
+*.parquet
+*.hmac_key
+.hmac_key
+mapping.csv
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+*.onnx
+*.pth
+*.pt
+*.h5
+models/
+embeddings.parquet
+v1_calibration.json
+videos/
+objects_json/
+
+# Build artifacts
+*.egg-info/
+build/
+dist/
