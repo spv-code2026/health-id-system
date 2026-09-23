@@ -200,7 +200,7 @@ for s in all_sessions:
         "match_score": (r.get("match") or {}).get("score"),
         "created": s.created_at[:19],
     })
-st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
 st.markdown("---")
 st.caption(

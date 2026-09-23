@@ -189,12 +189,12 @@ with tab2:
                     },
                 ))
                 fig.update_layout(height=300)
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(fig, width="stretch")
 
             # Quality checks
             st.markdown("### Quality checks")
             qdf = pd.DataFrame([c.to_dict() for c in qr.checks])
-            st.dataframe(qdf, use_container_width=True, hide_index=True)
+            st.dataframe(qdf, width="stretch", hide_index=True)
 
             # Safety
             st.markdown("### Safety")
@@ -209,7 +209,7 @@ with tab2:
                 {"name": m.name, "value": m.value, "unit": m.unit.value}
                 for m in event.measurements
             ])
-            st.dataframe(mdf, use_container_width=True, hide_index=True)
+            st.dataframe(mdf, width="stretch", hide_index=True)
 
         except Exception as e:
             st.error(f"Ошибка: {type(e).__name__}: {e}")
@@ -304,7 +304,7 @@ with tab3:
                 yaxis_title="Cosine similarity",
                 height=400,
             )
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
 
 # ============ TAB 4: ОТЧЁТЫ ============
 with tab4:
@@ -346,7 +346,7 @@ with tab4:
                 )
                 fig.add_vline(x=0.9704, line_dash="dash",
                               annotation_text="mean = 0.9704")
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(fig, width="stretch")
 
     st.markdown("---")
     st.markdown("### V1 — Face Matching")
@@ -368,7 +368,7 @@ with tab4:
             xaxis_type="log",
             height=500,
         )
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
         st.markdown(f"""
         | Порог | FAR | FRR | TAR |
