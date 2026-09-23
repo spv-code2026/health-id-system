@@ -11,6 +11,7 @@ from app.api.schemas.verification import (
     SessionResult,
     VerificationStatus,
 )
+from app.adapters.ukz14 import adapter as ukz14_adapter
 from app.contours.identity.router import DecisionRouter, RouterInput
 from app.contours.identity.session_store import store
 from app.security.audit import AuditEvent, audit
@@ -154,3 +155,40 @@ async def review_decision(
         "decision": payload.decision,
         "final_status": final_status,
     }
+
+
+# --- UKZ-14 integration (whitelist output) ---
+
+@router.get("/integrations/ukz14/{sid}")
+async def ukz14_payload(sid: str, actor: Actor = Depends(get_actor)):
+    """Возвращает whitelist payload для UKZ-14.
+
+    Передаются только разрешённые поля. Raw media, embeddings и
+    medical data не попадают наружу (ТЗ УКЗ-17 раздел 2.3).
+    """
+    if actor.role not in {"intake", "admin", "researcher"}:
+        raise HTTPException(status_code=403, detail="role not allowed")
+
+    s = store.get(sid)
+    if s is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    if s.result is None:
+        raise HTTPException(status_code=409, detail="session not completed yet")
+
+    result = dict(s.result)
+    result["correlation_ref"] = s.correlation_ref
+    result["created_at"] = s.created_at
+    result["completed_at"] = s.completed_at
+
+    try:
+        payload = ukz14_adapter.build_payload(result)
+    except ValueError as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+    audit.record(AuditEvent(
+        actor=actor.actor_id,
+        action="ukz14.build_payload",
+        resource=f"session:{sid}",
+        result="ok",
+    ))
+    return payload

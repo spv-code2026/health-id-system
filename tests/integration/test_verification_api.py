@@ -269,3 +269,69 @@ def test_no_reference_image_in_audit() -> None:
         detail = str(e.get("detail", ""))
         assert "data:image" not in detail
         assert "base64" not in detail
+
+
+# --- UKZ-14 integration ---
+
+def test_ukz14_payload_only_whitelist() -> None:
+    client = TestClient(create_app())
+    created = _post_create(client)
+    sid = created.json()["verification_session_id"]
+    client.post(
+        f"/api/v1/verification/sessions/{sid}/complete",
+        headers={"X-Actor-Role": "intake"},
+    )
+    r = client.get(
+        f"/api/v1/integrations/ukz14/{sid}",
+        headers={"X-Actor-Role": "researcher"},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    from app.adapters.ukz14 import UKZ14_WHITELIST
+    for k in body.keys():
+        assert k in UKZ14_WHITELIST, f"non-whitelist field: {k}"
+
+
+def test_ukz14_payload_has_no_media() -> None:
+    client = TestClient(create_app())
+    created = _post_create(client)
+    sid = created.json()["verification_session_id"]
+    client.post(
+        f"/api/v1/verification/sessions/{sid}/complete",
+        headers={"X-Actor-Role": "intake"},
+    )
+    r = client.get(
+        f"/api/v1/integrations/ukz14/{sid}",
+        headers={"X-Actor-Role": "researcher"},
+    )
+    body = r.json()
+    text = r.text
+    for needle in ("video", "embedding", "reference_image", "heart_rate"):
+        assert needle not in text.lower(), f"forbidden '{needle}' in ukz14 payload"
+
+
+def test_ukz14_requires_completed_session() -> None:
+    client = TestClient(create_app())
+    created = _post_create(client)
+    sid = created.json()["verification_session_id"]
+    # без complete
+    r = client.get(
+        f"/api/v1/integrations/ukz14/{sid}",
+        headers={"X-Actor-Role": "researcher"},
+    )
+    assert r.status_code == 409
+
+
+def test_ukz14_forbidden_for_auditor() -> None:
+    client = TestClient(create_app())
+    created = _post_create(client)
+    sid = created.json()["verification_session_id"]
+    client.post(
+        f"/api/v1/verification/sessions/{sid}/complete",
+        headers={"X-Actor-Role": "intake"},
+    )
+    r = client.get(
+        f"/api/v1/integrations/ukz14/{sid}",
+        headers={"X-Actor-Role": "auditor"},
+    )
+    assert r.status_code == 403
