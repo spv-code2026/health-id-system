@@ -13,6 +13,7 @@ from fastapi import Header, HTTPException, status
 ALLOWED_ROLES = {
     "researcher",
     "clinical_reviewer",
+    "identity_reviewer",
     "auditor",
     "intake",
     "admin",

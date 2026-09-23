@@ -9,6 +9,7 @@ from app.api.routes.health import router as health_router
 from app.api.routes.intake import router as intake_router
 from app.api.routes.research import router as research_router
 from app.api.routes.governance import router as governance_router
+from app.api.routes.verification import router as verification_router
 
 
 def _setup_logging() -> None:
@@ -54,6 +55,7 @@ def create_app() -> FastAPI:
     app.include_router(intake_router)
     app.include_router(research_router)
     app.include_router(governance_router)
+    app.include_router(verification_router)
     return app
 
 
