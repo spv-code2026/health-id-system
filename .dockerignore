@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.git/
+.gitignore
+.env
+*.parquet
+*.mp4
+*.zip
+datasets/
+health_id_system.egg-info/
+validation/
+docs/
+demo/
+scripts/

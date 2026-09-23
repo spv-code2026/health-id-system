@@ -1,0 +1,13 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      HID_ENVIRONMENT: synthetic
+      HID_APP_VERSION: "0.3.0"
+      HID_ALLOW_REAL_DATA: "false"
+    volumes:
+      - ./configs:/app/configs:ro
+      - ./data/synthetic:/app/data/synthetic:ro
+    restart: unless-stopped
