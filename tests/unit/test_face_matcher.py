@@ -25,7 +25,7 @@ def test_quality_check_to_dict() -> None:
     d = c.to_dict()
     assert d["name"] == "face_presence"
     assert d["status"] == "pass"
-    assert d["calibration_ref"] == "identity_v0"
+    assert d["calibration_ref"] == "identity_v1"
 
 
 def test_video_analysis_to_dict() -> None:

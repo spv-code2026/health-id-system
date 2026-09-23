@@ -1,10 +1,12 @@
-"""Face matcher + tracking для UKZ-17 (P3).
+"""Face matcher + tracking + extended quality (UKZ-17, P2/P3).
 
-Детекция, tracking главного лица, quality checks, 1:1 matching.
-Только техническая проверка. Не принимает решение о допуске.
+Детекция, tracking главного лица, quality checks (resolution, face_presence,
+multiple_faces, lost_track, blur, head_pose, lighting, occlusion),
+1:1 matching. Только техническая проверка.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,11 +18,18 @@ import numpy as np
 MIN_SHORT_SIDE = 480
 FACE_PRESENCE_FAIL = 0.50
 FACE_PRESENCE_WARN = 0.70
-MULTIPLE_FACES_RATE_FAIL = 0.20   # >20% кадров с 2+ лицами -> not_evaluable
-LOST_TRACK_RATE_FAIL = 0.30        # >30% кадров без главного лица -> lost_track
+MULTIPLE_FACES_RATE_WARN = 0.50   # 50% кадров с 2+ лицами — warning
+MULTIPLE_FACES_RATE_FAIL = 0.70   # 70% — fail
+LOST_TRACK_RATE_FAIL = 0.30
 BLUR_THRESHOLD = 60.0
+HEAD_POSE_YAW_MAX = 25.0
+HEAD_POSE_PITCH_MAX = 20.0
+HEAD_POSE_ROLL_MAX = 15.0
+LIGHTING_BRIGHTNESS_MIN = 40.0
+LIGHTING_BRIGHTNESS_MAX = 220.0
+OCCLUSION_MAX = 0.10
 SAMPLE_EVERY_N = 10
-IOU_TRACK_THRESHOLD = 0.30         # если bbox пересекается с главным <30% — считаем новым
+IOU_TRACK_THRESHOLD = 0.30
 
 
 @dataclass
@@ -30,7 +39,7 @@ class QualityCheck:
     threshold: float | None
     unit: str
     status: str
-    calibration_ref: str = "identity_v0"
+    calibration_ref: str = "identity_v1"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -88,6 +97,65 @@ def _iou(a: tuple, b: tuple) -> float:
     return float(inter / union) if union > 0 else 0.0
 
 
+def _head_pose_from_landmarks(face) -> tuple[float | None, float | None, float | None]:
+    """Приблизительная оценка yaw/pitch/roll по 5 точкам kps.
+
+    InsightFace buffalo_l даёт kps: left_eye, right_eye, nose, left_mouth, right_mouth.
+    Точная 3D-оценка не делается — это quality proxy.
+    """
+    try:
+        kps = getattr(face, "kps", None)
+        if kps is None or len(kps) < 5:
+            return None, None, None
+
+        left_eye = kps[0]
+        right_eye = kps[1]
+        nose = kps[2]
+
+        eye_center_x = (left_eye[0] + right_eye[0]) / 2
+        eye_center_y = (left_eye[1] + right_eye[1]) / 2
+        eye_dist = abs(right_eye[0] - left_eye[0]) + 1e-6
+
+        yaw = (nose[0] - eye_center_x) / eye_dist * 45.0
+        pitch = (nose[1] - eye_center_y) / eye_dist * 30.0
+        roll = math.degrees(math.atan2(
+            right_eye[1] - left_eye[1],
+            right_eye[0] - left_eye[0],
+        ))
+        return float(yaw), float(pitch), float(roll)
+    except Exception:
+        return None, None, None
+
+
+def _lighting_score(frame: np.ndarray) -> float | None:
+    """Mean brightness кадра (0..255). Proxy для освещения."""
+    try:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        return float(gray.mean())
+    except Exception:
+        return None
+
+
+def _occlusion_ratio(face) -> float | None:
+    """Приблизительная оценка окклюзии по aspect ratio bbox.
+
+    Норма лица ~0.75 (w/h). Отклонение — признак окклюзии
+    (очки, маска, рука, головной убор).
+    """
+    try:
+        bbox = face.bbox
+        w = float(bbox[2] - bbox[0])
+        h = float(bbox[3] - bbox[1])
+        if w <= 0 or h <= 0:
+            return None
+        aspect = w / h
+        if 0.65 <= aspect <= 0.90:
+            return 0.0
+        return min(0.30, abs(aspect - 0.775))
+    except Exception:
+        return None
+
+
 class FaceMatcher:
     def __init__(
         self,
@@ -107,8 +175,6 @@ class FaceMatcher:
         )
         self._app.prepare(ctx_id=0, det_size=det_size)
 
-    # --- public API ---
-
     def analyze_video(self, video_path: str | Path) -> VideoAnalysis:
         path = Path(video_path)
         cap = cv2.VideoCapture(str(path))
@@ -125,8 +191,10 @@ class FaceMatcher:
 
         embeddings: list[np.ndarray] = []
         blurs: list[float] = []
+        poses: list[tuple[float, float, float]] = []
+        lightings: list[float] = []
+        occlusions: list[float] = []
 
-        # tracking главного лица
         main_bbox: tuple | None = None
 
         frame_idx = 0
@@ -134,42 +202,50 @@ class FaceMatcher:
             ret, frame = cap.read()
             if not ret:
                 break
+
             if frame_idx % SAMPLE_EVERY_N == 0:
                 sampled += 1
                 faces = self._app.get(frame)
 
+                chosen = None
                 if len(faces) == 0:
                     no_face_frames += 1
                     lost_track_frames += 1
                 elif len(faces) > 1:
                     multiple_faces_frames += 1
-                    # выбираем лицо, ближайшее к главному (или самое большое)
-                    faces_found += 1
                     chosen = self._pick_main_face(faces, main_bbox)
                     main_bbox = tuple(chosen.bbox)
+                    faces_found += 1
+                else:
+                    chosen = faces[0]
+                    bbox = tuple(chosen.bbox)
+                    if main_bbox is not None and _iou(main_bbox, bbox) < IOU_TRACK_THRESHOLD:
+                        lost_track_frames += 1
+                    main_bbox = bbox
+                    faces_found += 1
+
+                if chosen is not None:
                     if chosen.embedding is not None:
                         embeddings.append(chosen.embedding)
                     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                     blurs.append(float(cv2.Laplacian(gray, cv2.CV_64F).var()))
-                else:
-                    face = faces[0]
-                    bbox = tuple(face.bbox)
-                    # продолжение трека?
-                    if main_bbox is not None and _iou(main_bbox, bbox) < IOU_TRACK_THRESHOLD:
-                        # скачок — считаем потерю трека
-                        lost_track_frames += 1
-                    main_bbox = bbox
-                    faces_found += 1
-                    if face.embedding is not None:
-                        embeddings.append(face.embedding)
-                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                    blurs.append(float(cv2.Laplacian(gray, cv2.CV_64F).var()))
+
+                    y, p_, r = _head_pose_from_landmarks(chosen)
+                    if y is not None:
+                        poses.append((y, p_, r))
+
+                    light = _lighting_score(frame)
+                    if light is not None:
+                        lightings.append(light)
+
+                    occ = _occlusion_ratio(chosen)
+                    if occ is not None:
+                        occlusions.append(occ)
 
             frame_idx += 1
 
         cap.release()
 
-        # --- checks ---
         checks: list[QualityCheck] = []
         reason_codes: list[str] = []
 
@@ -186,7 +262,7 @@ class FaceMatcher:
         if not res_ok:
             reason_codes.append("low_resolution")
 
-        # face presence
+        # face_presence
         if sampled > 0:
             presence = faces_found / sampled
             if presence >= FACE_PRESENCE_WARN:
@@ -198,45 +274,42 @@ class FaceMatcher:
                 st = "fail"
                 reason_codes.append("quality_low")
             checks.append(QualityCheck(
-                name="face_presence",
-                value=round(presence, 4),
-                threshold=FACE_PRESENCE_WARN,
-                unit="ratio",
-                status=st,
+                name="face_presence", value=round(presence, 4),
+                threshold=FACE_PRESENCE_WARN, unit="ratio", status=st,
             ))
         else:
             checks.append(QualityCheck(
-                name="face_presence", value=None, threshold=FACE_PRESENCE_WARN,
-                unit="ratio", status="not_evaluable",
+                name="face_presence", value=None,
+                threshold=FACE_PRESENCE_WARN, unit="ratio", status="not_evaluable",
             ))
             reason_codes.append("no_face")
 
-        # multiple faces rate
+        # multiple_faces rate — двухуровневый порог
         if sampled > 0:
             mf_rate = multiple_faces_frames / sampled
-            mf_ok = mf_rate <= MULTIPLE_FACES_RATE_FAIL
-            checks.append(QualityCheck(
-                name="multiple_faces",
-                value=round(mf_rate, 4),
-                threshold=MULTIPLE_FACES_RATE_FAIL,
-                unit="rate",
-                status="pass" if mf_ok else "fail",
-            ))
-            if not mf_ok:
+            if mf_rate <= MULTIPLE_FACES_RATE_WARN:
+                mf_status = "pass"
+            elif mf_rate <= MULTIPLE_FACES_RATE_FAIL:
+                mf_status = "warning"
                 reason_codes.append("multiple_faces")
+            else:
+                mf_status = "fail"
+                reason_codes.append("multiple_faces")
+            checks.append(QualityCheck(
+                name="multiple_faces", value=round(mf_rate, 4),
+                threshold=MULTIPLE_FACES_RATE_WARN, unit="rate",
+                status=mf_status,
+            ))
 
-        # lost track rate
+        # lost_track rate
         if sampled > 0:
             lt_rate = lost_track_frames / sampled
-            lt_ok = lt_rate <= LOST_TRACK_RATE_FAIL
             checks.append(QualityCheck(
-                name="lost_track",
-                value=round(lt_rate, 4),
-                threshold=LOST_TRACK_RATE_FAIL,
-                unit="rate",
-                status="pass" if lt_ok else "warning",
+                name="lost_track", value=round(lt_rate, 4),
+                threshold=LOST_TRACK_RATE_FAIL, unit="rate",
+                status="pass" if lt_rate <= LOST_TRACK_RATE_FAIL else "warning",
             ))
-            if not lt_ok:
+            if lt_rate > LOST_TRACK_RATE_FAIL:
                 reason_codes.append("lost_track")
 
         # blur
@@ -244,10 +317,8 @@ class FaceMatcher:
             median_blur = float(np.median(blurs))
             blur_ok = median_blur >= BLUR_THRESHOLD
             checks.append(QualityCheck(
-                name="blur",
-                value=round(median_blur, 2),
-                threshold=BLUR_THRESHOLD,
-                unit="laplacian_var",
+                name="blur", value=round(median_blur, 2),
+                threshold=BLUR_THRESHOLD, unit="laplacian_var",
                 status="pass" if blur_ok else "warning",
             ))
             if not blur_ok:
@@ -256,6 +327,62 @@ class FaceMatcher:
             checks.append(QualityCheck(
                 name="blur", value=None, threshold=BLUR_THRESHOLD,
                 unit="laplacian_var", status="not_evaluable",
+            ))
+
+        # head_pose
+        if poses:
+            yaw_med = float(np.median([p[0] for p in poses]))
+            pitch_med = float(np.median([p[1] for p in poses]))
+            roll_med = float(np.median([p[2] for p in poses]))
+            pose_ok = (abs(yaw_med) <= HEAD_POSE_YAW_MAX
+                       and abs(pitch_med) <= HEAD_POSE_PITCH_MAX
+                       and abs(roll_med) <= HEAD_POSE_ROLL_MAX)
+            checks.append(QualityCheck(
+                name="head_pose",
+                value=round(max(abs(yaw_med), abs(pitch_med), abs(roll_med)), 2),
+                threshold=HEAD_POSE_YAW_MAX, unit="degrees",
+                status="pass" if pose_ok else "warning",
+            ))
+            if not pose_ok:
+                reason_codes.append("head_pose_out_of_range")
+        else:
+            checks.append(QualityCheck(
+                name="head_pose", value=None, threshold=HEAD_POSE_YAW_MAX,
+                unit="degrees", status="not_evaluable",
+            ))
+
+        # lighting
+        if lightings:
+            brightness = float(np.median(lightings))
+            light_ok = LIGHTING_BRIGHTNESS_MIN <= brightness <= LIGHTING_BRIGHTNESS_MAX
+            checks.append(QualityCheck(
+                name="lighting", value=round(brightness, 1),
+                threshold=LIGHTING_BRIGHTNESS_MIN, unit="brightness_0_255",
+                status="pass" if light_ok else "warning",
+            ))
+            if not light_ok:
+                reason_codes.append("lighting_poor")
+        else:
+            checks.append(QualityCheck(
+                name="lighting", value=None, threshold=LIGHTING_BRIGHTNESS_MIN,
+                unit="brightness_0_255", status="not_evaluable",
+            ))
+
+        # occlusion
+        if occlusions:
+            occ_med = float(np.median(occlusions))
+            occ_ok = occ_med <= OCCLUSION_MAX
+            checks.append(QualityCheck(
+                name="occlusion", value=round(occ_med, 4),
+                threshold=OCCLUSION_MAX, unit="ratio",
+                status="pass" if occ_ok else "warning",
+            ))
+            if not occ_ok:
+                reason_codes.append("occlusion_high")
+        else:
+            checks.append(QualityCheck(
+                name="occlusion", value=None, threshold=OCCLUSION_MAX,
+                unit="ratio", status="not_evaluable",
             ))
 
         # overall
@@ -268,7 +395,6 @@ class FaceMatcher:
         else:
             overall = "pass"
 
-        # aggregated embedding
         embedding = None
         if embeddings:
             arr = np.stack(embeddings, axis=0)
@@ -294,7 +420,6 @@ class FaceMatcher:
 
     @staticmethod
     def _pick_main_face(faces, prev_bbox):
-        """Выбирает главное лицо: ближайшее к предыдущему (или самое крупное)."""
         if prev_bbox is None:
             return max(faces, key=lambda f: (f.bbox[2]-f.bbox[0])*(f.bbox[3]-f.bbox[1]))
         return max(faces, key=lambda f: _iou(prev_bbox, tuple(f.bbox)))
