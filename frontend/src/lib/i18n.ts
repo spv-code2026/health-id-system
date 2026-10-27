@@ -1,0 +1,58 @@
+export const STATUS_RU: Record<string, string> = {
+  verified: "Подтверждено",
+  manual_review: "Ручная проверка",
+  not_verified: "Не подтверждено",
+  not_evaluable: "Не оценено",
+};
+
+export const STATUS_COLORS: Record<string, string> = {
+  verified: "text-emerald-400 bg-emerald-500/10 border-emerald-500/20",
+  manual_review: "text-amber-400 bg-amber-500/10 border-amber-500/20",
+  not_verified: "text-red-400 bg-red-500/10 border-red-500/20",
+  not_evaluable: "text-slate-400 bg-slate-500/10 border-slate-500/20",
+};
+
+export const STATUS_PIE_COLORS: Record<string, string> = {
+  verified: "#10b981",
+  manual_review: "#f59e0b",
+  not_verified: "#ef4444",
+  not_evaluable: "#64748b",
+};
+
+export const REASON_RU: Record<string, string> = {
+  match_borderline: "Пограничный результат",
+  match_below_threshold: "Ниже порога совпадения",
+  pad_not_evaluable: "Liveness не проверен",
+  quality_low: "Низкое качество видео",
+  multiple_faces: "Несколько лиц в кадре",
+  no_face: "Лицо не найдено",
+  lost_track: "Потеря трека лица",
+  reference_unavailable: "Эталон недоступен",
+  media_invalid: "Видео повреждено",
+  liveness_failed: "Liveness не пройден",
+  head_pose_out_of_range: "Наклон головы вне нормы",
+  high_blur: "Размытость изображения",
+  lighting_poor: "Плохое освещение",
+  occlusion_high: "Лицо перекрыто",
+  borderline_face_presence: "Мало кадров с лицом",
+  low_resolution: "Низкое разрешение",
+};
+
+export const QUALITY_NAMES_RU: Record<string, string> = {
+  resolution: "Разрешение",
+  face_presence: "Наличие лица",
+  multiple_faces: "Несколько лиц",
+  lost_track: "Потеря трека",
+  blur: "Размытость",
+  head_pose: "Наклон головы",
+  lighting: "Освещение",
+  occlusion: "Перекрытие",
+};
+
+export function reasonRu(code: string): string {
+  return REASON_RU[code] || code;
+}
+
+export function statusRu(status: string): string {
+  return STATUS_RU[status] || status;
+}

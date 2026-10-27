@@ -453,3 +453,145 @@ class FaceMatcher:
             "decision": decision,
             "algorithm_version": f"face_{self.model_name}_v1",
         }
+
+    def analyze_image(self, image_path: str | Path) -> VideoAnalysis:
+        """Анализ одного изображения (reference photo).
+
+        Находит лицо, извлекает embedding. Не применяет video-specific
+        проверки (face_presence, multiple_faces rate, lost_track).
+        """
+        path = Path(image_path)
+        img = cv2.imread(str(path))
+        if img is None:
+            return VideoAnalysis(
+                video_path=str(path),
+                total_frames=0, sampled_frames=0, faces_detected=0,
+                overall_quality="not_evaluable",
+                reason_codes=["media_invalid"],
+            )
+
+        h, w = img.shape[:2]
+        faces = self._app.get(img)
+
+        checks: list[QualityCheck] = []
+        reason_codes: list[str] = []
+
+        # resolution
+        short_side = min(w, h)
+        res_ok = short_side >= MIN_SHORT_SIDE
+        checks.append(QualityCheck(
+            name="resolution", value=float(short_side),
+            threshold=float(MIN_SHORT_SIDE), unit="px_short_side",
+            status="pass" if res_ok else "warning",
+        ))
+        if not res_ok:
+            reason_codes.append("low_resolution")
+
+        # face detection
+        if len(faces) == 0:
+            checks.append(QualityCheck(
+                name="face_presence", value=0.0, threshold=1.0,
+                unit="ratio", status="fail",
+            ))
+            reason_codes.append("no_face")
+            return VideoAnalysis(
+                video_path=str(path),
+                total_frames=1, sampled_frames=1, faces_detected=0,
+                quality_checks=checks,
+                overall_quality="fail",
+                reason_codes=reason_codes,
+            )
+
+        if len(faces) > 1:
+            reason_codes.append("multiple_faces")
+
+        face = max(
+            faces,
+            key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]),
+        )
+
+        checks.append(QualityCheck(
+            name="face_presence", value=1.0, threshold=1.0,
+            unit="ratio", status="pass",
+        ))
+
+        # blur
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        blur_val = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        blur_ok = blur_val >= BLUR_THRESHOLD
+        checks.append(QualityCheck(
+            name="blur", value=round(blur_val, 2),
+            threshold=BLUR_THRESHOLD, unit="laplacian_var",
+            status="pass" if blur_ok else "warning",
+        ))
+        if not blur_ok:
+            reason_codes.append("high_blur")
+
+        # lighting
+        light = float(gray.mean())
+        light_ok = LIGHTING_BRIGHTNESS_MIN <= light <= LIGHTING_BRIGHTNESS_MAX
+        checks.append(QualityCheck(
+            name="lighting", value=round(light, 1),
+            threshold=LIGHTING_BRIGHTNESS_MIN, unit="brightness_0_255",
+            status="pass" if light_ok else "warning",
+        ))
+        if not light_ok:
+            reason_codes.append("lighting_poor")
+
+        # head pose
+        y, p_, r = _head_pose_from_landmarks(face)
+        if y is not None:
+            pose_ok = (abs(y) <= HEAD_POSE_YAW_MAX
+                       and abs(p_) <= HEAD_POSE_PITCH_MAX
+                       and abs(r) <= HEAD_POSE_ROLL_MAX)
+            checks.append(QualityCheck(
+                name="head_pose",
+                value=round(max(abs(y), abs(p_), abs(r)), 2),
+                threshold=HEAD_POSE_YAW_MAX, unit="degrees",
+                status="pass" if pose_ok else "warning",
+            ))
+            if not pose_ok:
+                reason_codes.append("head_pose_out_of_range")
+
+        # overall
+        if any(c.status == "fail" for c in checks):
+            overall = "fail"
+        elif any(c.status == "warning" for c in checks):
+            overall = "pass_with_warnings"
+        else:
+            overall = "pass"
+
+        return VideoAnalysis(
+            video_path=str(path),
+            total_frames=1, sampled_frames=1, faces_detected=1,
+            quality_checks=checks,
+            embedding=face.embedding.tolist() if face.embedding is not None else None,
+            overall_quality=overall,
+            reason_codes=reason_codes,
+        )
+
+    def extract_frame_with_bbox(self, video_path: str | Path, frame_idx: int = 0) -> tuple[np.ndarray | None, dict | None]:
+        """Извлекает кадр из видео с bbox+landmarks для preview.
+
+        Возвращает (frame, info) или (None, None).
+        """
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            return None, None
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+        ret, frame = cap.read()
+        cap.release()
+        if not ret:
+            return None, None
+
+        faces = self._app.get(frame)
+        if not faces:
+            return frame, None
+
+        face = max(
+            faces,
+            key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]),
+        )
+        bbox = [int(x) for x in face.bbox]
+        kps = face.kps.tolist() if face.kps is not None else None
+        return frame, {"bbox": bbox, "kps": kps}
