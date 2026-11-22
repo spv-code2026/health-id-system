@@ -3,7 +3,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_prefix="HID_")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_prefix="HID_",
+        extra="ignore",
+    )
 
     app_name: str = "health-id-system"
     app_version: str = "0.2.0"
@@ -11,9 +15,20 @@ class Settings(BaseSettings):
 
     config_dir: Path = Path("configs")
     data_dir: Path = Path("data/synthetic")
+    datasets_dir: Path = Path("/home/pavel/Стажировка/datasets/health_id")
+    models_dir: Path | None = None
 
     database_url: str | None = None
     allow_real_data: bool = False
+
+    jwt_secret: str = "ukz17-dev-secret-change-in-production-32bytes"
+    jwt_algorithm: str = "HS256"
+    jwt_expire_minutes: int = 1440
+    jwt_issuer: str = "ukz17"
+
+    @property
+    def resolved_models_dir(self) -> Path:
+        return self.models_dir or (self.datasets_dir / "models")
 
 
 settings = Settings()

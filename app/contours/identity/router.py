@@ -31,6 +31,7 @@ class RouterInput:
     no_face: bool = False
     multiple_faces: bool = False
     lost_track: bool = False
+    require_pad: bool = True
 
 
 @dataclass
@@ -73,23 +74,23 @@ class DecisionRouter:
         # 3. PAD не прошёл (если есть результат)
         if inp.pad_status == "fail":
             return RouterOutput("not_verified", ["liveness_failed"], False)
-        if inp.pad_status == "not_evaluable":
-            reasons.append("pad_not_evaluable")
-            return RouterOutput("manual_review", reasons, True)
 
-        # 4. match
+        # 4. match — явное несовпадение (< 0.20) сразу даёт not_verified
         if inp.match_score is None:
             return RouterOutput("not_evaluable", ["model_error"], False)
 
+        if inp.match_score < MATCH_BORDERLINE_LOW:
+            return RouterOutput("not_verified", ["match_below_threshold"], False)
+
+        if inp.pad_status == "not_evaluable" and inp.require_pad:
+            reasons.append("pad_not_evaluable")
+            return RouterOutput("manual_review", reasons, True)
+
         if inp.match_score >= MATCH_BORDERLINE_HIGH:
-            # match прошёл, качество warning?
             warnings = [c["name"] for c in inp.quality_checks if c.get("status") == "warning"]
-            if warnings:
+            if warnings and inp.match_score < 0.45:
                 reasons.append("quality_low")
                 return RouterOutput("manual_review", reasons, True)
             return RouterOutput("verified", [], False)
 
-        if inp.match_score >= MATCH_BORDERLINE_LOW:
-            return RouterOutput("manual_review", ["match_borderline"], True)
-
-        return RouterOutput("not_verified", ["match_below_threshold"], False)
+        return RouterOutput("manual_review", ["match_borderline"], True)

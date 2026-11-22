@@ -3,6 +3,7 @@ export const STATUS_RU: Record<string, string> = {
   manual_review: "Ручная проверка",
   not_verified: "Не подтверждено",
   not_evaluable: "Не оценено",
+  created: "Создана",
 };
 
 export const STATUS_COLORS: Record<string, string> = {
@@ -17,6 +18,7 @@ export const STATUS_PIE_COLORS: Record<string, string> = {
   manual_review: "#f59e0b",
   not_verified: "#ef4444",
   not_evaluable: "#64748b",
+  created: "#475569",
 };
 
 export const REASON_RU: Record<string, string> = {
@@ -55,4 +57,13 @@ export function reasonRu(code: string): string {
 
 export function statusRu(status: string): string {
   return STATUS_RU[status] || status;
+}
+
+export function pluralRu(n: number, one: string, few: string, many: string): string {
+  const abs = Math.abs(n) % 100;
+  const mod10 = abs % 10;
+  if (abs >= 11 && abs <= 19) return many;
+  if (mod10 === 1) return one;
+  if (mod10 >= 2 && mod10 <= 4) return few;
+  return many;
 }

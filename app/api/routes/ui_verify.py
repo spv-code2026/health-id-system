@@ -1,269 +1,123 @@
-"""Upload-based + demo verify endpoints для UI."""
+"""Строго 1:1 upload/archive verification endpoints для UI с сохранением в PostgreSQL."""
 from __future__ import annotations
 
-import base64
-import random
+import json
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
-import cv2
-import numpy as np
 import pandas as pd
-from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from starlette.concurrency import run_in_threadpool
 
-from app.contours.identity.face_matcher import FaceMatcher
-from app.contours.identity.router import DecisionRouter, RouterInput
-from app.security.jwt_auth import verify_token
+from app.config import settings
+from app.contours.identity.pipeline import execute_1to1_pipeline
+from app.contours.identity.session_store import store
+from app.security.audit import AuditEvent, audit
+from app.security.auth import Actor, get_actor
+from app.security.retention import RetentionClass, retention_store
 
 router = APIRouter(prefix="/api/v1/ui/verify", tags=["ui-verify"])
 
-ROOT = Path.home() / "Стажировка" / "datasets" / "health_id"
+ROOT = settings.datasets_dir
 VIDEOS = ROOT / "unpacked" / "videos" / "videos"
 PARQUET = ROOT / "deidentified" / "embeddings.parquet"
 REFS_DIR = ROOT / "references"
 REFS_MANIFEST = REFS_DIR / "manifest.json"
 
 
-def _require_auth(authorization: str | None = Header(default=None)):
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="missing token")
-    payload = verify_token(authorization.removeprefix("Bearer ").strip())
-    if payload is None:
-        raise HTTPException(status_code=401, detail="invalid token")
-    return payload
+async def _persist_ui_result(actor: Actor, ref_label: str, out: dict, source: str) -> str:
+    session, _ = await store.create(
+        reference_image_ref=ref_label,
+        consent_or_legal_basis_ref="ui-manual-1to1",
+        correlation_ref=f"ui-{source}",
+        client_context={"device_class": "web-console", "source": source},
+        idempotency_key=f"ui-{uuid4()}",
+    )
+    sid = session.verification_session_id
+    await retention_store.asave_evidence(sid, out.get("reference_preview"), out.get("video_preview"))
+    await store.complete(sid, {
+        "verification_session_id": sid,
+        "status": out["status"],
+        "decision_reason_codes": out["reason_codes"],
+        "match": {"score": out["match_score"], "threshold_profile": "identity_v1_0_31", "status": "pass" if out["match_score"] is not None and out["match_score"] >= out["threshold"] else "not_evaluable" if out["match_score"] is None else "fail"},
+        "liveness": out["liveness"],
+        "quality_checks": out["quality_checks"],
+        "algorithm_version": out["algorithm_version"],
+        "model_versions": out["model_versions"],
+        "config_snapshot_hash": out["config_snapshot_hash"],
+        "review_required": out["review_required"],
+        "latency_s": out["latency_s"],
+        "trace_id": session.trace_id,
+        "audit_ref": session.trace_id,
+    })
+    await audit.arecord(AuditEvent(actor=actor.actor_id, action="ui.verify_1to1", resource=f"session:{sid}", result=out["status"], trace_id=session.trace_id, detail={"source": source}))
+    return sid
 
-
-_matcher: FaceMatcher | None = None
-
-
-def get_matcher() -> FaceMatcher:
-    global _matcher
-    if _matcher is None:
-        _matcher = FaceMatcher()
-    return _matcher
-
-
-def _encode_jpeg(frame: np.ndarray) -> str:
-    ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
-    if not ok:
-        return ""
-    return base64.b64encode(buf.tobytes()).decode("ascii")
-
-
-def _read_image_base64(path: Path) -> str | None:
-    if not path.exists():
-        return None
-    with open(path, "rb") as f:
-        return base64.b64encode(f.read()).decode("ascii")
-
-
-def _extract_frame_base64(video_path: Path) -> str | None:
-    m = get_matcher()
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        return None
-    for _ in range(60):
-        ret, frame = cap.read()
-        if not ret:
-            break
-        faces = m._app.get(frame)
-        if faces:
-            cap.release()
-            return _encode_jpeg(frame)
-    cap.release()
-    return None
-
-
-# =================== УЖЕ СУЩЕСТВУЮЩИЕ ===================
 
 @router.post("/upload")
 async def verify_upload(
-    reference: UploadFile = File(...),
     video: UploadFile = File(...),
-    _: dict = Depends(_require_auth),
+    reference: UploadFile | None = File(default=None),
+    subject_ref: str | None = Form(default=None),
+    actor: Actor = Depends(get_actor),
 ):
-    ref_suffix = Path(reference.filename or "ref.jpg").suffix or ".jpg"
-    vid_suffix = Path(video.filename or "vid.mp4").suffix or ".mp4"
+    if actor.role not in {"intake", "admin", "researcher"}:
+        raise HTTPException(403, "role not allowed")
+    if reference is None and not subject_ref:
+        raise HTTPException(422, "Требуется эталон: загрузите фото (reference) или выберите субъекта (subject_ref)")
 
-    with tempfile.NamedTemporaryFile(suffix=ref_suffix, delete=False) as f_ref:
-        f_ref.write(await reference.read())
-        ref_path = f_ref.name
-    with tempfile.NamedTemporaryFile(suffix=vid_suffix, delete=False) as f_vid:
-        f_vid.write(await video.read())
-        vid_path = f_vid.name
-
+    ref_tmp: str | None = None
+    vid_tmp: str | None = None
     try:
-        m = get_matcher()
-        ref_res = m.analyze_image(ref_path)
-        if ref_res.embedding is None:
-            raise HTTPException(422, f"Reference не пригоден: {ref_res.reason_codes}")
+        with tempfile.NamedTemporaryFile(suffix=Path(video.filename or "vid.mp4").suffix or ".mp4", delete=False) as fv:
+            fv.write(await video.read())
+            vid_tmp = fv.name
 
-        vid_res = m.analyze_video(vid_path)
+        if reference is not None:
+            with tempfile.NamedTemporaryFile(suffix=Path(reference.filename or "ref.jpg").suffix or ".jpg", delete=False) as fr:
+                fr.write(await reference.read())
+                ref_tmp = fr.name
+            ref_path = Path(ref_tmp)
+            ref_label = f"upload:{Path(reference.filename or 'ref.jpg').name}"
+        else:
+            ref_path = REFS_DIR / f"{subject_ref}.jpg"
+            if not ref_path.exists():
+                raise HTTPException(404, f"Эталон {subject_ref} не найден")
+            ref_label = str(subject_ref)
 
-        if vid_res.embedding is None:
-            router_ = DecisionRouter()
-            routed = router_.route(RouterInput(
-                quality_checks=[c.to_dict() for c in vid_res.quality_checks],
-                match_score=None, pad_status="not_evaluable", no_face=True,
-            ))
-            return {
-                "status": routed.status,
-                "reason_codes": routed.reason_codes,
-                "match_score": None,
-                "quality_checks": [c.to_dict() for c in vid_res.quality_checks],
-                "reference_quality": [c.to_dict() for c in ref_res.quality_checks],
-                "reference_preview": None,
-                "video_preview": None,
-                "algorithm_version": f"face_{m.model_name}_v1",
-            }
-
-        score = m.cosine_similarity(vid_res.embedding, ref_res.embedding)
-        routed = DecisionRouter().route(RouterInput(
-            quality_checks=[c.to_dict() for c in vid_res.quality_checks],
-            match_score=score, pad_status="not_evaluable",
-        ))
-
-        return {
-            "status": routed.status,
-            "reason_codes": routed.reason_codes,
-            "match_score": round(score, 4),
-            "threshold": 0.31,
-            "decision": (
-                "verification_pass" if score >= 0.31
-                else "manual_review" if score >= 0.20 else "fail"
-            ),
-            "quality_checks": [c.to_dict() for c in vid_res.quality_checks],
-            "reference_quality": [c.to_dict() for c in ref_res.quality_checks],
-            "reference_preview": _read_image_base64(Path(ref_path)) or "",
-            "video_preview": _extract_frame_base64(Path(vid_path)) or "",
-            "algorithm_version": f"face_{m.model_name}_v1",
-        }
+        out = await run_in_threadpool(execute_1to1_pipeline, Path(vid_tmp), ref_path)
     finally:
-        Path(ref_path).unlink(missing_ok=True)
-        Path(vid_path).unlink(missing_ok=True)
+        if ref_tmp:
+            Path(ref_tmp).unlink(missing_ok=True)
+        if vid_tmp:
+            Path(vid_tmp).unlink(missing_ok=True)
+        await retention_store.aregister(RetentionClass.RAW_MEDIA, immediate_deleted=True)
 
+    sid = await _persist_ui_result(actor, ref_label, out, source="upload")
+    return {**out, "verification_session_id": sid, "subject_ref": subject_ref}
 
-# =================== АРХИВ ЭТАЛОНОВ ===================
 
 @router.get("/references")
-async def list_references(_: dict = Depends(_require_auth)):
-    """Список эталонных фото (кадры из видео по субъектам)."""
+async def list_references(actor: Actor = Depends(get_actor)):
     if not REFS_MANIFEST.exists():
         return {"items": [], "note": "Сначала запустите generate_references.py"}
-
-    manifest = pd.read_json(REFS_MANIFEST, typ="series").to_dict()  # type: ignore
-    import json as _json
-    manifest = _json.loads(REFS_MANIFEST.read_text())
-
+    manifest = json.loads(REFS_MANIFEST.read_text(encoding="utf-8"))
+    from app.contours.identity.pipeline import read_image_b64
     items = []
     for sid, info in manifest.items():
-        img_path = REFS_DIR / info["filename"]
-        img_b64 = _read_image_base64(img_path)
+        img_b64 = read_image_b64(REFS_DIR / info["filename"])
         if img_b64:
-            items.append({
-                "subject_ref": sid,
-                "video_id": info["video_id"],
-                "preview": img_b64,
-            })
-
+            items.append({"subject_ref": sid, "video_id": info["video_id"], "preview": img_b64})
     return {"items": items, "total": len(items)}
 
-
-# =================== АРХИВ ВИДЕО ===================
 
 @router.get("/videos")
-async def list_videos(_: dict = Depends(_require_auth)):
-    """Список видео, сгруппированных по субъектам (без preview)."""
+async def list_videos(actor: Actor = Depends(get_actor)):
     if not PARQUET.exists():
         return {"items": []}
-
     df = pd.read_parquet(PARQUET)
     df = df[df["embedding"].notna() & df["subject_ref"].notna()]
-
-    # Возьмём до 50 видео на субъекта для UI (не всё 2199)
-    items = []
-    for sid, group in df.groupby("subject_ref"):
-        vids = group["video_id"].tolist()[:20]  # ограничим
-        for v in vids:
-            items.append({
-                "subject_ref": sid,
-                "video_id": v,
-                "exists": (VIDEOS / v).exists(),
-            })
-
+    items = [{"subject_ref": sid, "video_id": v, "exists": (VIDEOS / v).exists()} for sid, group in df.groupby("subject_ref") for v in group["video_id"].tolist()[:20]]
     items.sort(key=lambda x: x["subject_ref"])
     return {"items": items, "total": len(items)}
-
-
-# =================== СРАВНЕНИЕ ИЗ АРХИВА ===================
-
-@router.post("/compare-archive")
-async def compare_archive(body: dict, _: dict = Depends(_require_auth)):
-    """Сравнение эталона из архива с видео из архива.
-
-    body: {subject_ref: str, video_id: str}
-    """
-    if not PARQUET.exists():
-        raise HTTPException(404, "dataset not found")
-
-    subject_ref = body["subject_ref"]
-    video_id = body["video_id"]
-
-    # Эталон
-    ref_path = REFS_DIR / f"{subject_ref}.jpg"
-    if not ref_path.exists():
-        raise HTTPException(404, f"reference {subject_ref} not found")
-
-    # Видео
-    vid_path = VIDEOS / video_id
-    if not vid_path.exists():
-        raise HTTPException(404, f"video {video_id} not found")
-
-    m = get_matcher()
-    ref_res = m.analyze_image(str(ref_path))
-    if ref_res.embedding is None:
-        raise HTTPException(422, "reference has no face")
-
-    vid_res = m.analyze_video(str(vid_path))
-
-    if vid_res.embedding is None:
-        return {
-            "status": "not_evaluable",
-            "reason_codes": ["no_face"],
-            "match_score": None,
-            "reference_preview": _read_image_base64(ref_path),
-            "video_preview": _extract_frame_base64(vid_path),
-            "quality_checks": [c.to_dict() for c in vid_res.quality_checks],
-            "reference_quality": [c.to_dict() for c in ref_res.quality_checks],
-        }
-
-    score = m.cosine_similarity(vid_res.embedding, ref_res.embedding)
-    routed = DecisionRouter().route(RouterInput(
-        quality_checks=[c.to_dict() for c in vid_res.quality_checks],
-        match_score=score, pad_status="not_evaluable",
-    ))
-
-    # Ground truth: если video_id из того же subject → genuine
-    df = pd.read_parquet(PARQUET)
-    row = df[df["video_id"] == video_id]
-    is_same = bool(not row.empty and row.iloc[0]["subject_ref"] == subject_ref)
-
-    return {
-        "status": routed.status,
-        "reason_codes": routed.reason_codes,
-        "match_score": round(score, 4),
-        "threshold": 0.31,
-        "decision": (
-            "verification_pass" if score >= 0.31
-            else "manual_review" if score >= 0.20 else "fail"
-        ),
-        "quality_checks": [c.to_dict() for c in vid_res.quality_checks],
-        "reference_quality": [c.to_dict() for c in ref_res.quality_checks],
-        "reference_preview": _read_image_base64(ref_path),
-        "video_preview": _extract_frame_base64(vid_path),
-        "ground_truth": "genuine" if is_same else "impostor",
-        "correct": (
-            (is_same and score >= 0.31) or (not is_same and score < 0.31)
-        ),
-        "algorithm_version": f"face_{m.model_name}_v1",
-    }

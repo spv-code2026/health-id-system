@@ -28,7 +28,7 @@ async def calculate(
 
     raw = store.get_event(req.event_id)
     if raw is None:
-        audit.record(AuditEvent(
+        await audit.arecord(AuditEvent(
             actor=actor.actor_id, action="research.calculate",
             resource=f"event:{req.event_id}", result="not_found",
         ))
@@ -43,7 +43,7 @@ async def calculate(
         )
 
     result = engine.calculate(event, history=[])
-    audit.record(AuditEvent(
+    await audit.arecord(AuditEvent(
         actor=actor.actor_id, action="research.calculate",
         resource=f"event:{req.event_id}", result=result.status,
         detail={"algorithm_version": engine.algorithm_version},

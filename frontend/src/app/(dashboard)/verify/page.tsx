@@ -1,41 +1,56 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { useEffect, useState } from "react";
 import {
-  Loader2, CheckCircle2, XCircle, AlertCircle, Play,
-  ShieldCheck, ShieldX, ShieldAlert, RefreshCw, Video,
-  User, Calendar, Activity,
+  Loader2, AlertCircle, Play, ShieldCheck, ShieldX, ShieldAlert,
+  RefreshCw, Video, User, Image as ImageIcon, ExternalLink, Clock, Calendar,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { QUALITY_NAMES_RU, REASON_RU } from "@/lib/i18n";
+import { QUALITY_NAMES_RU, reasonRu } from "@/lib/i18n";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
-type Candidate = { subject_ref: string; score: number };
-
-type Employee = {
+type EmployeeItem = {
   subject_ref: string;
   full_name: string;
   tabelny: string;
-  gender: string;
-  birth_date: string;
   organization: string;
-  examinations_count: number;
   preview: string | null;
 };
 
-type IdentifyResult = {
-  status: string;
-  best_score: number;
-  threshold: number;
-  video_preview: string | null;
-  candidates: Candidate[];
-  employee: Employee | null;
-  quality_checks: {
-    name: string; value: number | null; threshold: number | null;
-    unit: string; status: string;
-  }[];
+type VideoItem = {
   video_id: string;
+  subject_ref?: string;
+};
+
+type VerifyResult = {
+  verification_session_id: string;
+  status: string;
+  reason_codes: string[];
+  match_score: number | null;
+  threshold: number;
+  liveness: { status: string; method?: string };
+  quality_checks: {
+    name: string;
+    value: number | null;
+    threshold: number | null;
+    unit: string;
+    status: string;
+  }[];
+  reference_preview: string | null;
+  video_preview: string | null;
+  latency_s: number;
+  algorithm_version: string;
+  subject_ref?: string | null;
+  video_id?: string | null;
+  employee?: {
+    subject_ref: string;
+    full_name: string;
+    tabelny: string;
+    organization: string;
+    examinations_count?: number;
+  } | null;
   exam_data?: {
     object_id: string;
     exam_date_ru: string;
@@ -54,78 +69,99 @@ type IdentifyResult = {
   } | null;
 };
 
-type VideoItem = { video_id: string; exists: boolean; subject_ref?: string };
-
 export default function VerifyPage() {
   const [tab, setTab] = useState<"archive" | "upload">("archive");
+  const [employees, setEmployees] = useState<EmployeeItem[]>([]);
   const [videos, setVideos] = useState<VideoItem[]>([]);
-  const [selectedVideo, setSelectedVideo] = useState<string | null>(null);
-  const [uploadFile, setUploadFile] = useState<File | null>(null);
-  const [uploadUrl, setUploadUrl] = useState("");
-  const [search, setSearch] = useState("");
-  const [result, setResult] = useState<IdentifyResult | null>(null);
+
+  const [selectedSubject, setSelectedSubject] = useState<string>("");
+  const [selectedVideo, setSelectedVideo] = useState<string>("");
+  const [onlySubjectVideos, setOnlySubjectVideos] = useState(false);
+  const [empSearch, setEmpSearch] = useState("");
+  const [vidSearch, setVidSearch] = useState("");
+
+  const [uploadVideo, setUploadVideo] = useState<File | null>(null);
+  const [uploadVideoUrl, setUploadVideoUrl] = useState("");
+  const [uploadRef, setUploadRef] = useState<File | null>(null);
+  const [uploadRefUrl, setUploadRefUrl] = useState("");
+  const [uploadSubjectRef, setUploadSubjectRef] = useState<string>("");
+
+  const [result, setResult] = useState<VerifyResult | null>(null);
   const [loading, setLoading] = useState(false);
-  const [progress, setProgress] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
-    (async () => {
-      const token = localStorage.getItem("ukz17_token");
-      const res = await fetch(`${API_URL}/api/v1/ui/real/videos`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await res.json();
-      setVideos(data.items || []);
-    })();
+    const token = localStorage.getItem("ukz17_token");
+    const headers = { Authorization: `Bearer ${token}` };
+    Promise.all([
+      fetch(`${API_URL}/api/v1/ui/real/employees`, { headers }).then((r) => r.json()),
+      fetch(`${API_URL}/api/v1/ui/real/videos`, { headers }).then((r) => r.json()),
+    ])
+      .then(([empData, vidData]) => {
+        setEmployees(empData.employees || []);
+        setVideos(vidData.items || []);
+      })
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
-    if (!uploadFile) { setUploadUrl(""); return; }
-    const url = URL.createObjectURL(uploadFile);
-    setUploadUrl(url);
+    if (!uploadVideo) { setUploadVideoUrl(""); return; }
+    const url = URL.createObjectURL(uploadVideo);
+    setUploadVideoUrl(url);
     return () => URL.revokeObjectURL(url);
-  }, [uploadFile]);
+  }, [uploadVideo]);
 
-  async function identifyArchive() {
-    if (!selectedVideo) return;
+  useEffect(() => {
+    if (!uploadRef) { setUploadRefUrl(""); return; }
+    const url = URL.createObjectURL(uploadRef);
+    setUploadRefUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [uploadRef]);
+
+  async function runArchiveVerify() {
+    if (!selectedSubject || !selectedVideo) return;
     setLoading(true);
     setError("");
     setResult(null);
-    setProgress("Загрузка видео…");
     try {
       const token = localStorage.getItem("ukz17_token");
-      const res = await fetch(`${API_URL}/api/v1/ui/real/identify`, {
+      const res = await fetch(`${API_URL}/api/v1/ui/real/verify`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ video_id: selectedVideo }),
+        body: JSON.stringify({
+          subject_ref: selectedSubject,
+          video_id: selectedVideo,
+        }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: res.statusText }));
-        throw new Error(err.detail || "Ошибка");
+        throw new Error(err.detail || "Ошибка верификации");
       }
       setResult(await res.json());
     } catch (e: any) {
       setError(e.message);
     } finally {
       setLoading(false);
-      setProgress("");
     }
   }
 
-  async function identifyUpload() {
-    if (!uploadFile) return;
+  async function runUploadVerify() {
+    if (!uploadVideo || (!uploadRef && !uploadSubjectRef)) return;
     setLoading(true);
     setError("");
     setResult(null);
-    setProgress("Загрузка файла…");
     try {
       const token = localStorage.getItem("ukz17_token");
       const fd = new FormData();
-      fd.append("video", uploadFile);
-      setProgress("Обработка видео… (5-30 сек)");
+      fd.append("video", uploadVideo);
+      if (uploadRef) {
+        fd.append("reference", uploadRef);
+      } else if (uploadSubjectRef) {
+        fd.append("subject_ref", uploadSubjectRef);
+      }
       const res = await fetch(`${API_URL}/api/v1/ui/verify/upload`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
@@ -133,45 +169,58 @@ export default function VerifyPage() {
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: res.statusText }));
-        throw new Error(err.detail || "Ошибка");
+        throw new Error(err.detail || "Ошибка верификации");
       }
       setResult(await res.json());
     } catch (e: any) {
       setError(e.message);
     } finally {
       setLoading(false);
-      setProgress("");
     }
   }
 
   function reset() {
-    setSelectedVideo(null);
-    setUploadFile(null);
     setResult(null);
     setError("");
   }
 
+  const filteredEmployees = employees.filter((e) => {
+    const q = empSearch.toLowerCase();
+    return (
+      e.full_name.toLowerCase().includes(q) ||
+      e.tabelny.toLowerCase().includes(q) ||
+      e.subject_ref.toLowerCase().includes(q)
+    );
+  });
+
   const filteredVideos = videos
-    .filter((v) => v.video_id.toLowerCase().includes(search.toLowerCase()))
+    .filter((v) => {
+      if (onlySubjectVideos && selectedSubject && v.subject_ref !== selectedSubject) {
+        return false;
+      }
+      return v.video_id.toLowerCase().includes(vidSearch.toLowerCase());
+    })
     .slice(0, 100);
+
+  const selectedEmpObj = employees.find((e) => e.subject_ref === selectedSubject);
 
   return (
     <div className="p-8 max-w-6xl space-y-6">
       <div className="flex items-start justify-between">
         <div>
           <h1 className="text-3xl font-bold tracking-tight text-white">
-            Проверка личности
+            Верификация личности (1:1)
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Загрузите видео с камеры — система определит, кто это
+            Сравнение видео с камеры против конкретного эталонного фото по ТЗ УКЗ-17
           </p>
         </div>
-        {(selectedVideo || uploadFile || result) && (
+        {result && (
           <button
             onClick={reset}
             className="px-4 py-2 rounded-lg border border-slate-700 hover:bg-slate-800 text-sm text-slate-300 flex items-center gap-2"
           >
-            <RefreshCw className="w-4 h-4" /> Начать заново
+            <RefreshCw className="w-4 h-4" /> Новая проверка
           </button>
         )}
       </div>
@@ -188,7 +237,7 @@ export default function VerifyPage() {
                   : "text-slate-400 hover:text-white"
               )}
             >
-              Видео из архива
+              Из архива (1:1)
             </button>
             <button
               onClick={() => setTab("upload")}
@@ -199,81 +248,213 @@ export default function VerifyPage() {
                   : "text-slate-400 hover:text-white"
               )}
             >
-              Загрузить своё
+              Загрузить файлы (1:1)
             </button>
           </div>
 
           {tab === "archive" && (
-            <div className="glass rounded-xl p-6">
-              <h3 className="font-semibold text-white mb-4 flex items-center gap-2">
-                <Video className="w-5 h-5 text-blue-400" />
-                Выберите видео с камеры ({videos.length})
-              </h3>
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Поиск по ID видео…"
-                className="w-full px-4 py-2.5 rounded-lg bg-slate-950 border border-slate-800 text-sm text-white mb-4"
-              />
-              <div className="max-h-96 overflow-y-auto border border-slate-800 rounded-lg">
-                {filteredVideos.map((v) => (
-                  <button
-                    key={v.video_id}
-                    onClick={() => setSelectedVideo(v.video_id)}
-                    className={cn(
-                      "w-full text-left px-4 py-3 border-b border-slate-800/50 hover:bg-slate-800/50 transition text-sm",
-                      selectedVideo === v.video_id
-                        ? "bg-blue-500/10 text-blue-400"
-                        : "text-white"
-                    )}
-                  >
-                    <div className="font-mono truncate">{v.video_id}</div>
-                  </button>
-                ))}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="glass rounded-xl p-6 space-y-4">
+                <h3 className="font-semibold text-white flex items-center gap-2">
+                  <User className="w-5 h-5 text-blue-400" />
+                  1. Эталон субъекта ({employees.length})
+                </h3>
+                <input
+                  type="text"
+                  value={empSearch}
+                  onChange={(e) => setEmpSearch(e.target.value)}
+                  placeholder="Поиск по ФИО, табельному или ref…"
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-white"
+                />
+                <div className="max-h-72 overflow-y-auto border border-slate-800 rounded-lg divide-y divide-slate-800/50">
+                  {filteredEmployees.map((e) => (
+                    <button
+                      key={e.subject_ref}
+                      onClick={() => setSelectedSubject(e.subject_ref)}
+                      className={cn(
+                        "w-full text-left px-3 py-2.5 flex items-center gap-3 hover:bg-slate-800/50 transition text-sm",
+                        selectedSubject === e.subject_ref
+                          ? "bg-blue-500/10 text-blue-400"
+                          : "text-white"
+                      )}
+                    >
+                      {e.preview ? (
+                        <img
+                          src={`data:image/jpeg;base64,${e.preview}`}
+                          alt={e.full_name}
+                          className="w-10 h-10 rounded object-cover border border-slate-700 shrink-0"
+                        />
+                      ) : (
+                        <div className="w-10 h-10 rounded bg-slate-800 shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="font-medium truncate">{e.full_name}</div>
+                        <div className="text-xs text-slate-400 font-mono truncate">
+                          Таб. {e.tabelny} · {e.subject_ref.slice(0, 12)}…
+                        </div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+                {selectedEmpObj && (
+                  <div className="text-xs text-emerald-400">
+                    Выбран эталон: {selectedEmpObj.full_name} ({selectedEmpObj.tabelny})
+                  </div>
+                )}
+              </div>
+
+              <div className="glass rounded-xl p-6 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-semibold text-white flex items-center gap-2">
+                    <Video className="w-5 h-5 text-blue-400" />
+                    2. Видео с камеры ({videos.length})
+                  </h3>
+                  <label className="flex items-center gap-2 text-xs text-slate-400 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={onlySubjectVideos}
+                      onChange={(e) => setOnlySubjectVideos(e.target.checked)}
+                      className="rounded border-slate-700"
+                    />
+                    Только выбранного субъекта
+                  </label>
+                </div>
+                <input
+                  type="text"
+                  value={vidSearch}
+                  onChange={(e) => setVidSearch(e.target.value)}
+                  placeholder="Поиск по ID видео…"
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-white"
+                />
+                <div className="max-h-72 overflow-y-auto border border-slate-800 rounded-lg divide-y divide-slate-800/50">
+                  {filteredVideos.map((v) => (
+                    <button
+                      key={v.video_id}
+                      onClick={() => setSelectedVideo(v.video_id)}
+                      className={cn(
+                        "w-full text-left px-3 py-2.5 hover:bg-slate-800/50 transition text-sm",
+                        selectedVideo === v.video_id
+                          ? "bg-blue-500/10 text-blue-400"
+                          : "text-white"
+                      )}
+                    >
+                      <div className="font-mono text-xs truncate">{v.video_id}</div>
+                      {v.subject_ref && (
+                        <div className="text-[11px] text-slate-500 font-mono">
+                          субъект: {v.subject_ref.slice(0, 14)}…
+                        </div>
+                      )}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           )}
 
           {tab === "upload" && (
-            <div className="glass rounded-xl p-6">
-              <h3 className="font-semibold text-white mb-4 flex items-center gap-2">
-                <Video className="w-5 h-5 text-blue-400" />
-                Загрузите видео с камеры
-              </h3>
-              <label className="flex items-center gap-3 px-6 py-8 rounded-xl border-2 border-dashed border-slate-700 hover:border-blue-500/50 hover:bg-blue-500/5 cursor-pointer transition">
-                <Video className="w-8 h-8 text-blue-400" />
-                <div className="flex-1">
-                  <div className="text-sm text-white">
-                    {uploadFile ? uploadFile.name : "Нажмите, чтобы выбрать видео (mp4/mov)"}
-                  </div>
-                  {uploadFile && (
-                    <div className="text-xs text-emerald-400 mt-1">
-                      ✓ {Math.round(uploadFile.size / 1024)} KB
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="glass rounded-xl p-6 space-y-4">
+                <h3 className="font-semibold text-white flex items-center gap-2">
+                  <Video className="w-5 h-5 text-blue-400" />
+                  1. Видео с камеры
+                </h3>
+                <label className="flex items-center gap-3 px-4 py-6 rounded-xl border-2 border-dashed border-slate-700 hover:border-blue-500/50 cursor-pointer transition">
+                  <Video className="w-7 h-7 text-blue-400 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-sm text-white truncate">
+                      {uploadVideo ? uploadVideo.name : "Выбрать видео (mp4/mov)"}
                     </div>
-                  )}
-                </div>
-                <input
-                  type="file"
-                  accept="video/*"
-                  onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
-                  className="hidden"
-                />
-              </label>
-              {uploadUrl && (
-                <video
-                  src={uploadUrl}
-                  controls
-                  className="mt-4 w-full max-h-80 rounded-lg border border-slate-800 bg-black"
-                />
-              )}
+                    {uploadVideo && (
+                      <div className="text-xs text-emerald-400 mt-1">
+                        ✓ {Math.round(uploadVideo.size / 1024)} KB
+                      </div>
+                    )}
+                  </div>
+                  <input
+                    type="file"
+                    accept="video/*"
+                    onChange={(e) => setUploadVideo(e.target.files?.[0] || null)}
+                    className="hidden"
+                  />
+                </label>
+                {uploadVideoUrl && (
+                  <video
+                    src={uploadVideoUrl}
+                    controls
+                    className="w-full max-h-60 rounded-lg border border-slate-800 bg-black"
+                  />
+                )}
+              </div>
+
+              <div className="glass rounded-xl p-6 space-y-4">
+                <h3 className="font-semibold text-white flex items-center gap-2">
+                  <ImageIcon className="w-5 h-5 text-blue-400" />
+                  2. Эталонное фото (1:1)
+                </h3>
+                <label className="flex items-center gap-3 px-4 py-6 rounded-xl border-2 border-dashed border-slate-700 hover:border-blue-500/50 cursor-pointer transition">
+                  <ImageIcon className="w-7 h-7 text-blue-400 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-sm text-white truncate">
+                      {uploadRef ? uploadRef.name : "Загрузить эталонное фото (jpg/png)"}
+                    </div>
+                    {uploadRef && (
+                      <div className="text-xs text-emerald-400 mt-1">
+                        ✓ {Math.round(uploadRef.size / 1024)} KB
+                      </div>
+                    )}
+                  </div>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => {
+                      setUploadRef(e.target.files?.[0] || null);
+                      setUploadSubjectRef("");
+                    }}
+                    className="hidden"
+                  />
+                </label>
+                {uploadRefUrl && (
+                  <img
+                    src={uploadRefUrl}
+                    alt="Эталон"
+                    className="max-h-48 rounded-lg border border-slate-800 object-contain"
+                  />
+                )}
+                {employees.length > 0 && (
+                  <div className="pt-2 border-t border-slate-800">
+                    <div className="text-xs text-slate-400 mb-2">
+                      Или выберите эталон из архива:
+                    </div>
+                    <select
+                      value={uploadSubjectRef}
+                      onChange={(e) => {
+                        setUploadSubjectRef(e.target.value);
+                        if (e.target.value) setUploadRef(null);
+                      }}
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-white"
+                    >
+                      <option value="">— Не выбран —</option>
+                      {employees.map((e) => (
+                        <option key={e.subject_ref} value={e.subject_ref}>
+                          {e.full_name} (таб. {e.tabelny})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
           <div className="flex items-center gap-3">
             <button
-              onClick={tab === "archive" ? identifyArchive : identifyUpload}
-              disabled={loading || (tab === "archive" ? !selectedVideo : !uploadFile)}
+              onClick={tab === "archive" ? runArchiveVerify : runUploadVerify}
+              disabled={
+                loading ||
+                (tab === "archive"
+                  ? !selectedSubject || !selectedVideo
+                  : !uploadVideo || (!uploadRef && !uploadSubjectRef))
+              }
               className="px-6 py-3 rounded-lg bg-blue-500 text-white font-medium hover:bg-blue-600 disabled:opacity-40 flex items-center gap-2"
             >
               {loading ? (
@@ -281,7 +462,7 @@ export default function VerifyPage() {
               ) : (
                 <Play className="w-5 h-5" />
               )}
-              {loading ? progress : "Проверить"}
+              {loading ? "Выполняется 1:1 верификация…" : "Проверить 1:1"}
             </button>
           </div>
 
@@ -293,36 +474,36 @@ export default function VerifyPage() {
         </>
       )}
 
-      {result && <IdentifyResultView result={result} />}
+      {result && <VerifyResultView result={result} />}
     </div>
   );
 }
 
-function IdentifyResultView({ result }: { result: IdentifyResult }) {
-  const score = result.best_score ?? 0;
+function VerifyResultView({ result }: { result: VerifyResult }) {
+  const score = result.match_score ?? 0;
   const threshold = result.threshold ?? 0.31;
 
-  let title = "НЕ ОПРЕДЕЛЕНО";
-  let sub = "Система не смогла определить сотрудника";
+  let title = "НЕ ОЦЕНИВАЕТСЯ";
+  let sub = "Недостаточно данных или сбой проверки качества";
   let Icon = AlertCircle;
-  let color = "text-slate-400";
+  let color = "text-slate-300";
   let bg = "bg-slate-500/10 border-slate-500/30";
 
-  if (result.status === "identified") {
-    title = "✓ ЛИЧНОСТЬ ОПРЕДЕЛЕНА";
-    sub = "Система уверена в совпадении";
+  if (result.status === "verified") {
+    title = "ЛИЧНОСТЬ ПОДТВЕРЖДЕНА";
+    sub = "1:1 совпадение выше порога, качество и liveness в норме";
     Icon = ShieldCheck;
     color = "text-emerald-400";
     bg = "bg-emerald-500/10 border-emerald-500/30";
   } else if (result.status === "manual_review") {
-    title = "⚠ ТРЕБУЕТСЯ РУЧНАЯ ПРОВЕРКА";
-    sub = "Пограничный результат — нужен оператор";
+    title = "ТРЕБУЕТСЯ РУЧНАЯ ПРОВЕРКА";
+    sub = "Сессия направлена в очередь оператора";
     Icon = ShieldAlert;
     color = "text-amber-400";
     bg = "bg-amber-500/10 border-amber-500/30";
-  } else if (result.status === "not_identified") {
-    title = "✗ ЛИЧНОСТЬ НЕ ОПРЕДЕЛЕНА";
-    sub = "Сотрудник не найден в базе";
+  } else if (result.status === "not_verified") {
+    title = "ЛИЧНОСТЬ НЕ ПОДТВЕРЖДЕНА";
+    sub = "1:1 совпадение ниже допустимого порога или liveness не пройден";
     Icon = ShieldX;
     color = "text-red-400";
     bg = "bg-red-500/10 border-red-500/30";
@@ -330,235 +511,229 @@ function IdentifyResultView({ result }: { result: IdentifyResult }) {
 
   return (
     <div className="space-y-4">
-      <div className={cn("rounded-xl border p-6", bg)}>
+      <div className={cn("rounded-xl border p-6 flex flex-wrap items-center justify-between gap-4", bg)}>
         <div className="flex items-center gap-4">
-          <Icon className={cn("w-12 h-12", color)} />
+          <Icon className={cn("w-11 h-11 shrink-0", color)} />
           <div>
             <div className={cn("text-2xl font-bold", color)}>{title}</div>
             <div className="text-sm text-slate-400 mt-1">{sub}</div>
           </div>
         </div>
+        <Link
+          href={`/sessions/${result.verification_session_id}`}
+          className="px-4 py-2 rounded-lg bg-slate-900 border border-slate-700 hover:bg-slate-800 text-sm text-white flex items-center gap-2"
+        >
+          Открыть сессию и УКЗ-14 <ExternalLink className="w-4 h-4" />
+        </Link>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        {/* Видео/кадр */}
-        <div className="lg:col-span-1 space-y-3">
-          <div className="glass rounded-xl p-4">
-            <h3 className="text-sm font-semibold text-white mb-3">Кадр с камеры</h3>
-            {result.video_preview ? (
-              <img
-                src={`data:image/jpeg;base64,${result.video_preview}`}
-                className="w-full rounded-lg border border-slate-800"
-              />
-            ) : (
-              <div className="aspect-video bg-slate-900 rounded-lg flex items-center justify-center text-slate-600">
-                нет кадра
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="glass rounded-xl p-4">
+          <h3 className="text-sm font-semibold text-white mb-3">Эталонное фото (1:1)</h3>
+          {result.reference_preview ? (
+            <img
+              src={`data:image/jpeg;base64,${result.reference_preview}`}
+              alt="Эталон"
+              className="w-full max-h-72 object-contain rounded-lg border border-slate-800 bg-slate-950"
+            />
+          ) : (
+            <div className="h-56 bg-slate-900 rounded-lg flex items-center justify-center text-slate-600 text-sm">
+              нет превью
+            </div>
+          )}
+          {result.employee && (
+            <div className="mt-3 text-xs text-slate-400 space-y-0.5">
+              <div className="text-sm font-semibold text-white">{result.employee.full_name}</div>
+              <div>Табельный: <span className="font-mono text-slate-200">{result.employee.tabelny}</span> · {result.employee.organization}</div>
+            </div>
+          )}
+        </div>
+
+        <div className="glass rounded-xl p-4">
+          <h3 className="text-sm font-semibold text-white mb-3">Кадр с камеры (bbox)</h3>
+          {result.video_preview ? (
+            <img
+              src={`data:image/jpeg;base64,${result.video_preview}`}
+              alt="Кадр с камеры"
+              className="w-full max-h-72 object-contain rounded-lg border border-slate-800 bg-slate-950"
+            />
+          ) : (
+            <div className="h-56 bg-slate-900 rounded-lg flex items-center justify-center text-slate-600 text-sm">
+              нет кадра
+            </div>
+          )}
+          <div className="mt-3 flex items-center justify-between text-xs text-slate-400">
+            <span className="flex items-center gap-1">
+              <Clock className="w-3.5 h-3.5" /> Время: {result.latency_s} с
+            </span>
+            <span className="font-mono">ID: {result.verification_session_id.slice(0, 12)}…</span>
+          </div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="glass rounded-xl p-5">
+          <div className="text-xs text-slate-400 mb-1">1:1 Совпадение</div>
+          <div className="text-3xl font-bold text-white font-mono">
+            {result.match_score !== null ? score.toFixed(3) : "—"}
+          </div>
+          <div className="text-xs text-slate-500 mt-1">порог {threshold}</div>
+          <div className="h-2 rounded-full bg-slate-800 overflow-hidden mt-3">
+            <div
+              className={cn(
+                "h-full",
+                score >= threshold ? "bg-emerald-500" : score >= 0.20 ? "bg-amber-500" : "bg-red-500"
+              )}
+              style={{ width: `${Math.max(0, Math.min(1, score)) * 100}%` }}
+            />
+          </div>
+        </div>
+
+        <div className="glass rounded-xl p-5">
+          <div className="text-xs text-slate-400 mb-1">Liveness (PAD)</div>
+          <div className="text-2xl font-semibold text-white">
+            {result.liveness?.status === "pass"
+              ? "Пройден"
+              : result.liveness?.status === "fail"
+              ? "Не пройден"
+              : "Не оценён"}
+          </div>
+          <div className="text-xs text-slate-500 mt-2">
+            метод: {result.liveness?.method || "—"}
+          </div>
+        </div>
+
+        <div className="glass rounded-xl p-5">
+          <div className="text-xs text-slate-400 mb-2">Коды причин</div>
+          {result.reason_codes.length === 0 ? (
+            <div className="text-sm text-emerald-400">Отклонений не выявлено</div>
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {result.reason_codes.map((c) => (
+                <span
+                  key={c}
+                  className="px-2 py-0.5 rounded bg-slate-800 text-xs text-slate-200"
+                >
+                  {reasonRu(c)}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+
+      {result.exam_data && (
+        <div className="glass rounded-xl p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+              <Calendar className="w-4 h-4 text-blue-400" />
+              Данные медосмотра (архив ПрМО) · {result.exam_data.exam_date_ru} {result.exam_data.exam_time_ru}
+            </h3>
+            <span className="text-[11px] text-slate-500">
+              Справочно по видео · не передаётся в УКЗ-14
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            <div className="p-3 rounded-lg bg-slate-900/50 border border-slate-800">
+              <div className="text-xs text-slate-500 mb-1">Пульс</div>
+              <div className="text-lg font-bold text-white font-mono">
+                {result.exam_data.heart_rate ?? "—"}
+                <span className="text-xs text-slate-500 ml-1">уд/мин</span>
               </div>
+            </div>
+
+            <div className="p-3 rounded-lg bg-slate-900/50 border border-slate-800">
+              <div className="text-xs text-slate-500 mb-1">Давление</div>
+              <div className="text-lg font-bold text-white font-mono">
+                {result.exam_data.blood_pressure_systolic ?? "—"}/{result.exam_data.blood_pressure_diastolic ?? "—"}
+                <span className="text-xs text-slate-500 ml-1">мм</span>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-lg bg-slate-900/50 border border-slate-800">
+              <div className="text-xs text-slate-500 mb-1">Температура</div>
+              <div className="text-lg font-bold text-white font-mono">
+                {result.exam_data.temperature != null ? result.exam_data.temperature.toFixed(1) : "—"}
+                <span className="text-xs text-slate-500 ml-1">°C</span>
+              </div>
+            </div>
+
+            <div className={cn(
+              "p-3 rounded-lg border",
+              result.exam_data.health_id == null ? "bg-slate-900/50 border-slate-800"
+                : result.exam_data.health_id >= 0.8 ? "bg-emerald-500/10 border-emerald-500/30"
+                : result.exam_data.health_id >= 0.5 ? "bg-amber-500/10 border-amber-500/30"
+                : "bg-red-500/10 border-red-500/30"
+            )}>
+              <div className="text-xs text-slate-500 mb-1">HEALTH ID</div>
+              <div className={cn(
+                "text-lg font-bold font-mono",
+                result.exam_data.health_id == null ? "text-slate-400"
+                  : result.exam_data.health_id >= 0.8 ? "text-emerald-400"
+                  : result.exam_data.health_id >= 0.5 ? "text-amber-400"
+                  : "text-red-400"
+              )}>
+                {result.exam_data.health_id != null ? result.exam_data.health_id.toFixed(3) : "—"}
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-3 flex flex-wrap gap-2 text-xs">
+            {result.exam_data.exam_type && (
+              <span className="px-2 py-1 rounded bg-slate-800 text-slate-300">
+                Тип: {result.exam_data.exam_type}
+              </span>
+            )}
+            {result.exam_data.alcohol && (
+              <span className="px-2 py-1 rounded bg-slate-800 text-slate-300">
+                Алкоголь: {result.exam_data.alcohol}
+              </span>
+            )}
+            {result.exam_data.safety === "critical" && (
+              <span className="px-2 py-1 rounded bg-red-500/20 text-red-400 border border-red-500/30 font-medium">
+                ⚠ КРИТИЧЕСКИЙ СИГНАЛ
+              </span>
+            )}
+            {result.exam_data.result_auto && (
+              <span className="px-2 py-1 rounded bg-slate-800 text-slate-300">
+                Авто: {result.exam_data.result_auto}
+              </span>
+            )}
+            {result.exam_data.result_medic && (
+              <span className="px-2 py-1 rounded bg-emerald-500/10 text-emerald-400">
+                Медик: {result.exam_data.result_medic}
+              </span>
             )}
           </div>
+        </div>
+      )}
 
-          <div className="glass rounded-xl p-4">
-            <h3 className="text-sm font-semibold text-white mb-2">Степень совпадения</h3>
-            <div className="text-4xl font-bold text-white font-mono">
-              {score.toFixed(3)}
-            </div>
-            <div className="text-xs text-slate-500 mt-2">
-              порог {threshold}
-            </div>
-            <div className="h-2 rounded-full bg-slate-800 overflow-hidden mt-3">
-              <div
-                className={cn(
-                  "h-full",
-                  score >= threshold ? "bg-emerald-500"
-                    : score >= 0.20 ? "bg-amber-500"
-                    : "bg-red-500"
-                )}
-                style={{ width: `${Math.max(0, Math.min(1, score)) * 100}%` }}
-              />
-            </div>
+      {result.quality_checks.length > 0 && (
+        <div className="glass rounded-xl p-5">
+          <h3 className="text-sm font-semibold text-white mb-3">Проверки качества</h3>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            {result.quality_checks.map((q) => (
+              <div key={q.name} className="p-3 rounded-lg bg-slate-900/50 border border-slate-800">
+                <div className="text-xs text-slate-400">{QUALITY_NAMES_RU[q.name] || q.name}</div>
+                <div className="font-mono text-sm text-white mt-0.5">
+                  {q.value != null ? q.value.toFixed(2) : "—"}
+                </div>
+                <div className={cn(
+                  "text-[11px] mt-1 inline-block px-1.5 py-0.5 rounded",
+                  q.status === "pass" ? "bg-emerald-500/10 text-emerald-400"
+                    : q.status === "warning" ? "bg-amber-500/10 text-amber-400"
+                    : q.status === "fail" ? "bg-red-500/10 text-red-400"
+                    : "bg-slate-500/10 text-slate-400"
+                )}>
+                  {q.status === "pass" ? "норма" : q.status === "warning" ? "внимание" : q.status === "fail" ? "провал" : "н/д"}
+                </div>
+              </div>
+            ))}
           </div>
         </div>
-
-        {/* Кандидат */}
-        <div className="lg:col-span-2 space-y-3">
-          {result.employee ? (
-            <div className="glass rounded-xl p-5">
-              <h3 className="text-sm font-semibold text-white mb-4 flex items-center gap-2">
-                <User className="w-4 h-4 text-blue-400" />
-                Определён сотрудник
-              </h3>
-
-              <div className="flex gap-4">
-                {result.employee.preview && (
-                  <img
-                    src={`data:image/jpeg;base64,${result.employee.preview}`}
-                    className="w-32 h-40 object-cover rounded-lg border border-slate-800"
-                  />
-                )}
-                <div className="flex-1 space-y-2">
-                  <div className="text-lg font-bold text-white">
-                    {result.employee.full_name}
-                  </div>
-                  <div className="text-sm text-slate-400">
-                    Табельный: <span className="text-white font-mono">{result.employee.tabelny}</span>
-                  </div>
-                  <div className="text-sm text-slate-400">
-                    Пол: {result.employee.gender}
-                  </div>
-                  <div className="text-sm text-slate-400">
-                    Дата рождения: {result.employee.birth_date}
-                  </div>
-                  <div className="text-sm text-slate-400">
-                    Организация: {result.employee.organization}
-                  </div>
-                  <div className="text-xs text-slate-500 mt-2">
-                    Всего осмотров: {result.employee.examinations_count}
-                  </div>
-                </div>
-              </div>
-            </div>
-          ) : (
-            <div className="glass rounded-xl p-6 text-center text-slate-400">
-              Сотрудник не найден в базе
-            </div>
-          )}
-
-          {/* Данные осмотра */}
-          {result.exam_data && (
-            <div className="glass rounded-xl p-5">
-              <h3 className="text-sm font-semibold text-white mb-4 flex items-center gap-2">
-                <Calendar className="w-4 h-4 text-blue-400" />
-                Данные осмотра · {result.exam_data.exam_date_ru} {result.exam_data.exam_time_ru}
-              </h3>
-
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                {/* Пульс */}
-                <div className="p-3 rounded-lg bg-slate-900/50 border border-slate-800">
-                  <div className="text-xs text-slate-500 mb-1">Пульс</div>
-                  <div className="text-lg font-bold text-white font-mono">
-                    {result.exam_data.heart_rate ?? "—"}
-                    <span className="text-xs text-slate-500 ml-1">уд/мин</span>
-                  </div>
-                </div>
-
-                {/* Давление */}
-                <div className="p-3 rounded-lg bg-slate-900/50 border border-slate-800">
-                  <div className="text-xs text-slate-500 mb-1">Давление</div>
-                  <div className="text-lg font-bold text-white font-mono">
-                    {result.exam_data.blood_pressure_systolic ?? "—"}/{result.exam_data.blood_pressure_diastolic ?? "—"}
-                    <span className="text-xs text-slate-500 ml-1">мм</span>
-                  </div>
-                </div>
-
-                {/* Температура */}
-                <div className="p-3 rounded-lg bg-slate-900/50 border border-slate-800">
-                  <div className="text-xs text-slate-500 mb-1">Температура</div>
-                  <div className="text-lg font-bold text-white font-mono">
-                    {result.exam_data.temperature?.toFixed(1) ?? "—"}
-                    <span className="text-xs text-slate-500 ml-1">°C</span>
-                  </div>
-                </div>
-
-                {/* HEALTH ID */}
-                <div className={cn(
-                  "p-3 rounded-lg border",
-                  result.exam_data.health_id == null ? "bg-slate-900/50 border-slate-800"
-                    : result.exam_data.health_id >= 0.8 ? "bg-emerald-500/10 border-emerald-500/30"
-                    : result.exam_data.health_id >= 0.5 ? "bg-amber-500/10 border-amber-500/30"
-                    : "bg-red-500/10 border-red-500/30"
-                )}>
-                  <div className="text-xs text-slate-500 mb-1">HEALTH ID</div>
-                  <div className={cn(
-                    "text-lg font-bold font-mono",
-                    result.exam_data.health_id == null ? "text-slate-400"
-                      : result.exam_data.health_id >= 0.8 ? "text-emerald-400"
-                      : result.exam_data.health_id >= 0.5 ? "text-amber-400"
-                      : "text-red-400"
-                  )}>
-                    {result.exam_data.health_id?.toFixed(3) ?? "—"}
-                  </div>
-                </div>
-              </div>
-
-              <div className="mt-3 flex flex-wrap gap-2 text-xs">
-                {result.exam_data.alcohol && (
-                  <span className="px-2 py-1 rounded bg-slate-800 text-slate-300">
-                    Алкоголь: {result.exam_data.alcohol}
-                  </span>
-                )}
-                {result.exam_data.safety === "critical" && (
-                  <span className="px-2 py-1 rounded bg-red-500/20 text-red-400 border border-red-500/30 font-medium">
-                    ⚠ КРИТИЧЕСКИЙ СИГНАЛ
-                  </span>
-                )}
-                {result.exam_data.result_auto && (
-                  <span className="px-2 py-1 rounded bg-slate-800 text-slate-300">
-                    Авто: {result.exam_data.result_auto}
-                  </span>
-                )}
-                {result.exam_data.result_medic && (
-                  <span className="px-2 py-1 rounded bg-emerald-500/10 text-emerald-400">
-                    Медик: {result.exam_data.result_medic}
-                  </span>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* Top-3 кандидаты */}
-          {result.candidates.length > 1 && (
-            <div className="glass rounded-xl p-4">
-              <h3 className="text-sm font-semibold text-white mb-3">
-                Альтернативные кандидаты
-              </h3>
-              <div className="space-y-2">
-                {result.candidates.map((c, i) => (
-                  <div
-                    key={c.subject_ref}
-                    className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-900/50 text-sm"
-                  >
-                    <span className="text-slate-400">
-                      #{i + 1} {c.subject_ref.slice(0, 16)}…
-                    </span>
-                    <span
-                      className={cn(
-                        "font-mono",
-                        c.score >= threshold ? "text-emerald-400" : "text-slate-500"
-                      )}
-                    >
-                      {c.score.toFixed(3)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Quality checks */}
-          {result.quality_checks.length > 0 && (
-            <div className="glass rounded-xl p-4">
-              <h3 className="text-sm font-semibold text-white mb-3">
-                Качество видео
-              </h3>
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
-                {result.quality_checks.map((q) => (
-                  <div
-                    key={q.name}
-                    className="p-2 rounded bg-slate-900/50 text-xs"
-                  >
-                    <div className="text-slate-500">
-                      {QUALITY_NAMES_RU[q.name] || q.name}
-                    </div>
-                    <div className="font-mono text-white text-sm">
-                      {q.value != null ? q.value.toFixed(2) : "—"}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
+      )}
     </div>
   );
 }

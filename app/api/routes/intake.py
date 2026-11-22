@@ -23,7 +23,7 @@ async def intake_event(
         event = HealthEvent.model_validate(payload)
     except ValidationError as exc:
         logger.warning("intake_rejected reason=schema_invalid")
-        audit.record(AuditEvent(
+        await audit.arecord(AuditEvent(
             actor=x_actor_id,
             action="intake.reject",
             resource="health_event",
@@ -42,7 +42,7 @@ async def intake_event(
     existing_id = store.get_by_idempotency(x_idempotency_key)
     if existing_id is not None:
         logger.info("intake_duplicate event_id=%s", existing_id)
-        audit.record(AuditEvent(
+        await audit.arecord(AuditEvent(
             actor=x_actor_id,
             action="intake.duplicate",
             resource=f"health_event:{existing_id}",
@@ -61,7 +61,7 @@ async def intake_event(
         idempotency_key=x_idempotency_key,
     )
     logger.info("intake_accepted event_id=%s", event_id)
-    audit.record(AuditEvent(
+    await audit.arecord(AuditEvent(
         actor=x_actor_id,
         action="intake.accept",
         resource=f"health_event:{event_id}",

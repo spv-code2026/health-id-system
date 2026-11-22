@@ -1,27 +1,22 @@
-"""JWT-based auth для demo UI.
-
-Mock users (для demo) + JWT token. В production — OIDC.
-"""
+"""Единый helper пользователей и токенов для UI и API (delegates to auth.py)."""
 from __future__ import annotations
 
 import hashlib
-import secrets
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
-import jwt  # PyJWT
+import jwt
 
-# В demo — фиксированный секрет. В production — из Vault/KMS.
-DEMO_SECRET = "demo-secret-change-in-production-please-1234567890"
-ALGORITHM = "HS256"
-TOKEN_TTL_SECONDS = 86400
+from app.security.auth import (
+    create_access_token,
+    decode_access_token,
+)
 
-# Demo users (в production — из БД / OIDC)
 DEMO_USERS: dict[str, dict[str, Any]] = {
     "pavel": {"password_hash": hashlib.sha256(b"demo123").hexdigest(), "role": "admin", "actor_id": "u-pavel"},
     "reviewer": {"password_hash": hashlib.sha256(b"demo123").hexdigest(), "role": "identity_reviewer", "actor_id": "u-reviewer"},
     "auditor": {"password_hash": hashlib.sha256(b"demo123").hexdigest(), "role": "auditor", "actor_id": "u-auditor"},
     "operator": {"password_hash": hashlib.sha256(b"demo123").hexdigest(), "role": "intake", "actor_id": "u-operator"},
+    "researcher": {"password_hash": hashlib.sha256(b"demo123").hexdigest(), "role": "researcher", "actor_id": "u-researcher"},
 }
 
 
@@ -35,22 +30,11 @@ def authenticate(username: str, password: str) -> dict[str, Any] | None:
 
 
 def create_token(actor_id: str, role: str) -> str:
-    now = datetime.now(timezone.utc)
-    payload = {
-        "sub": actor_id,
-        "role": role,
-        "iat": now,
-        "exp": now + timedelta(seconds=TOKEN_TTL_SECONDS),
-        "iss": "ukz17-demo",
-    }
-    return jwt.encode(payload, DEMO_SECRET, algorithm=ALGORITHM)
+    return create_access_token({"sub": actor_id, "role": role})
 
 
 def verify_token(token: str) -> dict[str, Any] | None:
     try:
-        return jwt.decode(
-            token, DEMO_SECRET, algorithms=[ALGORITHM],
-            issuer="ukz17-demo",
-        )
+        return decode_access_token(token)
     except jwt.PyJWTError:
         return None

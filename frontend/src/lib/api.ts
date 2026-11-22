@@ -16,6 +16,15 @@ export async function apiFetch<T>(
 
   const res = await fetch(`${API_URL}${path}`, { ...options, headers });
   if (!res.ok) {
+    if (
+      res.status === 401 &&
+      typeof window !== "undefined" &&
+      !path.includes("/login")
+    ) {
+      localStorage.removeItem("ukz17_token");
+      localStorage.removeItem("ukz17_role");
+      window.location.href = "/login";
+    }
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail || `HTTP ${res.status}`);
   }

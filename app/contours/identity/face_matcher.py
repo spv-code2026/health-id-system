@@ -1,11 +1,7 @@
-"""Face matcher + tracking + extended quality (UKZ-17, P2/P3).
-
-Детекция, tracking главного лица, quality checks (resolution, face_presence,
-multiple_faces, lost_track, blur, head_pose, lighting, occlusion),
-1:1 matching. Только техническая проверка.
-"""
+"""Face matcher + tracking + extended quality (UKZ-17, P2/P3)."""
 from __future__ import annotations
 
+import base64
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,12 +10,13 @@ from typing import Any
 import cv2
 import numpy as np
 
+from app.config import settings
 
 MIN_SHORT_SIDE = 480
 FACE_PRESENCE_FAIL = 0.50
 FACE_PRESENCE_WARN = 0.70
-MULTIPLE_FACES_RATE_WARN = 0.50   # 50% кадров с 2+ лицами — warning
-MULTIPLE_FACES_RATE_FAIL = 0.70   # 70% — fail
+MULTIPLE_FACES_RATE_WARN = 0.50
+MULTIPLE_FACES_RATE_FAIL = 0.70
 LOST_TRACK_RATE_FAIL = 0.30
 BLUR_THRESHOLD = 60.0
 HEAD_POSE_YAW_MAX = 25.0
@@ -29,6 +26,7 @@ LIGHTING_BRIGHTNESS_MIN = 40.0
 LIGHTING_BRIGHTNESS_MAX = 220.0
 OCCLUSION_MAX = 0.10
 SAMPLE_EVERY_N = 10
+MAX_SAMPLED_FRAMES = 120
 IOU_TRACK_THRESHOLD = 0.30
 
 
@@ -65,6 +63,8 @@ class VideoAnalysis:
     embedding: list[float] | None = None
     overall_quality: str = "not_evaluable"
     reason_codes: list[str] = field(default_factory=list)
+    best_preview_b64: str | None = None
+    frame_face_candidates: list[list[list[float]]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -97,91 +97,106 @@ def _iou(a: tuple, b: tuple) -> float:
     return float(inter / union) if union > 0 else 0.0
 
 
-def _head_pose_from_landmarks(face) -> tuple[float | None, float | None, float | None]:
-    """Приблизительная оценка yaw/pitch/roll по 5 точкам kps.
+def _norm_vec(face) -> np.ndarray | None:
+    vec = getattr(face, "normed_embedding", None)
+    if vec is None:
+        vec = getattr(face, "embedding", None)
+    if vec is None:
+        return None
+    arr = np.asarray(vec, dtype=np.float32)
+    n = float(np.linalg.norm(arr))
+    return (arr / n) if n > 0 else None
 
-    InsightFace buffalo_l даёт kps: left_eye, right_eye, nose, left_mouth, right_mouth.
-    Точная 3D-оценка не делается — это quality proxy.
-    """
+
+def _head_pose_from_landmarks(face) -> tuple[float | None, float | None, float | None]:
     try:
         kps = getattr(face, "kps", None)
         if kps is None or len(kps) < 5:
             return None, None, None
-
-        left_eye = kps[0]
-        right_eye = kps[1]
-        nose = kps[2]
-
+        left_eye, right_eye, nose = kps[0], kps[1], kps[2]
         eye_center_x = (left_eye[0] + right_eye[0]) / 2
         eye_center_y = (left_eye[1] + right_eye[1]) / 2
         eye_dist = abs(right_eye[0] - left_eye[0]) + 1e-6
-
         yaw = (nose[0] - eye_center_x) / eye_dist * 45.0
         pitch = (nose[1] - eye_center_y) / eye_dist * 30.0
-        roll = math.degrees(math.atan2(
-            right_eye[1] - left_eye[1],
-            right_eye[0] - left_eye[0],
-        ))
+        roll = math.degrees(math.atan2(right_eye[1] - left_eye[1], right_eye[0] - left_eye[0]))
         return float(yaw), float(pitch), float(roll)
     except Exception:
         return None, None, None
 
 
 def _lighting_score(frame: np.ndarray) -> float | None:
-    """Mean brightness кадра (0..255). Proxy для освещения."""
     try:
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        return float(gray.mean())
+        return float(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).mean())
     except Exception:
         return None
 
 
 def _occlusion_ratio(face) -> float | None:
-    """Приблизительная оценка окклюзии по aspect ratio bbox.
-
-    Норма лица ~0.75 (w/h). Отклонение — признак окклюзии
-    (очки, маска, рука, головной убор).
-    """
     try:
         bbox = face.bbox
-        w = float(bbox[2] - bbox[0])
-        h = float(bbox[3] - bbox[1])
+        w, h = float(bbox[2] - bbox[0]), float(bbox[3] - bbox[1])
         if w <= 0 or h <= 0:
             return None
         aspect = w / h
-        if 0.65 <= aspect <= 0.90:
-            return 0.0
-        return min(0.30, abs(aspect - 0.775))
+        return 0.0 if 0.65 <= aspect <= 0.90 else min(0.30, abs(aspect - 0.775))
     except Exception:
         return None
+
+
+def _encode_face_preview(frame: np.ndarray, face) -> str | None:
+    vis = frame.copy()
+    x1, y1, x2, y2 = [int(v) for v in face.bbox]
+    cv2.rectangle(vis, (x1, y1), (x2, y2), (0, 200, 255), 3)
+    kps = getattr(face, "kps", None)
+    if kps is not None:
+        for kp in kps:
+            cv2.circle(vis, (int(kp[0]), int(kp[1])), 5, (0, 255, 128), -1)
+    ok, buf = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return base64.b64encode(buf.tobytes()).decode("ascii") if ok else None
 
 
 class FaceMatcher:
     def __init__(
         self,
-        model_root: str | Path = "/home/pavel/Стажировка/datasets/health_id/models",
+        model_root: str | Path | None = None,
         model_name: str = "buffalo_l",
         providers: list[str] | None = None,
         det_size: tuple[int, int] = (640, 640),
     ) -> None:
+        try:
+            import onnxruntime as ort
+            if hasattr(ort, "preload_dlls"):
+                ort.preload_dlls()
+        except Exception:
+            pass
         from insightface.app import FaceAnalysis
 
         if providers is None:
             providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
+        resolved_root = Path(model_root) if model_root is not None else settings.resolved_models_dir
         self.model_name = model_name
         self._app = FaceAnalysis(
-            name=model_name, root=str(model_root), providers=providers
+            name=model_name, root=str(resolved_root), providers=providers
         )
         self._app.prepare(ctx_id=0, det_size=det_size)
 
     def analyze_video(self, video_path: str | Path) -> VideoAnalysis:
         path = Path(video_path)
         cap = cv2.VideoCapture(str(path))
+        if not cap.isOpened():
+            return VideoAnalysis(
+                video_path=str(path),
+                total_frames=0, sampled_frames=0, faces_detected=0,
+                overall_quality="not_evaluable",
+                reason_codes=["media_invalid"],
+            )
 
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        step = max(SAMPLE_EVERY_N, total_frames // MAX_SAMPLED_FRAMES) if total_frames > 0 else SAMPLE_EVERY_N
 
         sampled = 0
         faces_found = 0
@@ -189,13 +204,17 @@ class FaceMatcher:
         lost_track_frames = 0
         no_face_frames = 0
 
-        embeddings: list[np.ndarray] = []
+        scored_embeddings: list[tuple[float, float, np.ndarray]] = []
+        frame_face_candidates: list[list[list[float]]] = []
         blurs: list[float] = []
         poses: list[tuple[float, float, float]] = []
         lightings: list[float] = []
         occlusions: list[float] = []
 
         main_bbox: tuple | None = None
+        best_q = -1.0
+        best_frame: np.ndarray | None = None
+        best_face = None
 
         frame_idx = 0
         while True:
@@ -203,7 +222,7 @@ class FaceMatcher:
             if not ret:
                 break
 
-            if frame_idx % SAMPLE_EVERY_N == 0:
+            if frame_idx % step == 0:
                 sampled += 1
                 faces = self._app.get(frame)
 
@@ -224,11 +243,31 @@ class FaceMatcher:
                     main_bbox = bbox
                     faces_found += 1
 
+                if faces:
+                    hc_vecs = []
+                    all_vecs = []
+                    for f in faces:
+                        v = _norm_vec(f)
+                        if v is None:
+                            continue
+                        ds = float(getattr(f, "det_score", 0.7) or 0.7)
+                        vl = v.tolist()
+                        all_vecs.append(vl)
+                        if ds >= 0.65:
+                            hc_vecs.append(vl)
+                    if hc_vecs:
+                        frame_face_candidates.append(hc_vecs)
+                    elif all_vecs:
+                        frame_face_candidates.append(all_vecs)
+
                 if chosen is not None:
-                    if chosen.embedding is not None:
-                        embeddings.append(chosen.embedding)
                     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                    blurs.append(float(cv2.Laplacian(gray, cv2.CV_64F).var()))
+                    frame_blur = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+                    blurs.append(frame_blur)
+
+                    bx1, by1, bx2, by2 = [max(0, int(v)) for v in chosen.bbox]
+                    roi = gray[min(by1, height):min(by2, height), min(bx1, width):min(bx2, width)]
+                    face_blur = float(cv2.Laplacian(roi, cv2.CV_64F).var()) if roi.size > 0 else frame_blur
 
                     y, p_, r = _head_pose_from_landmarks(chosen)
                     if y is not None:
@@ -242,6 +281,25 @@ class FaceMatcher:
                     if occ is not None:
                         occlusions.append(occ)
 
+                    emb = _norm_vec(chosen)
+                    if emb is not None:
+                        det_score = float(getattr(chosen, "det_score", 0.7) or 0.7)
+                        area = max(1.0, float((bx2 - bx1) * (by2 - by1)))
+                        pose_w = 1.0
+                        if y is not None and p_ is not None:
+                            pose_w = max(0.15, 1.0 - (abs(y) / 45.0 + abs(p_) / 35.0) * 0.5)
+                        q_weight = (
+                            (det_score ** 2)
+                            * pose_w
+                            * min(2.0, math.sqrt(area) / 100.0)
+                            * min(2.0, max(0.2, face_blur / 60.0))
+                        )
+                        scored_embeddings.append((q_weight, det_score, emb))
+                        if q_weight > best_q:
+                            best_q = q_weight
+                            best_frame = frame.copy()
+                            best_face = chosen
+
             frame_idx += 1
 
         cap.release()
@@ -249,20 +307,16 @@ class FaceMatcher:
         checks: list[QualityCheck] = []
         reason_codes: list[str] = []
 
-        # resolution
         short_side = min(width, height)
         res_ok = short_side >= MIN_SHORT_SIDE
         checks.append(QualityCheck(
-            name="resolution",
-            value=float(short_side),
-            threshold=float(MIN_SHORT_SIDE),
-            unit="px_short_side",
+            name="resolution", value=float(short_side),
+            threshold=float(MIN_SHORT_SIDE), unit="px_short_side",
             status="pass" if res_ok else "warning",
         ))
         if not res_ok:
             reason_codes.append("low_resolution")
 
-        # face_presence
         if sampled > 0:
             presence = faces_found / sampled
             if presence >= FACE_PRESENCE_WARN:
@@ -284,7 +338,6 @@ class FaceMatcher:
             ))
             reason_codes.append("no_face")
 
-        # multiple_faces rate — двухуровневый порог
         if sampled > 0:
             mf_rate = multiple_faces_frames / sampled
             if mf_rate <= MULTIPLE_FACES_RATE_WARN:
@@ -297,11 +350,9 @@ class FaceMatcher:
                 reason_codes.append("multiple_faces")
             checks.append(QualityCheck(
                 name="multiple_faces", value=round(mf_rate, 4),
-                threshold=MULTIPLE_FACES_RATE_WARN, unit="rate",
-                status=mf_status,
+                threshold=MULTIPLE_FACES_RATE_WARN, unit="rate", status=mf_status,
             ))
 
-        # lost_track rate
         if sampled > 0:
             lt_rate = lost_track_frames / sampled
             checks.append(QualityCheck(
@@ -312,7 +363,6 @@ class FaceMatcher:
             if lt_rate > LOST_TRACK_RATE_FAIL:
                 reason_codes.append("lost_track")
 
-        # blur
         if blurs:
             median_blur = float(np.median(blurs))
             blur_ok = median_blur >= BLUR_THRESHOLD
@@ -329,7 +379,6 @@ class FaceMatcher:
                 unit="laplacian_var", status="not_evaluable",
             ))
 
-        # head_pose
         if poses:
             yaw_med = float(np.median([p[0] for p in poses]))
             pitch_med = float(np.median([p[1] for p in poses]))
@@ -351,7 +400,6 @@ class FaceMatcher:
                 unit="degrees", status="not_evaluable",
             ))
 
-        # lighting
         if lightings:
             brightness = float(np.median(lightings))
             light_ok = LIGHTING_BRIGHTNESS_MIN <= brightness <= LIGHTING_BRIGHTNESS_MAX
@@ -368,7 +416,6 @@ class FaceMatcher:
                 unit="brightness_0_255", status="not_evaluable",
             ))
 
-        # occlusion
         if occlusions:
             occ_med = float(np.median(occlusions))
             occ_ok = occ_med <= OCCLUSION_MAX
@@ -385,7 +432,6 @@ class FaceMatcher:
                 unit="ratio", status="not_evaluable",
             ))
 
-        # overall
         if any(c.status == "fail" for c in checks):
             overall = "fail"
         elif any(c.status == "warning" for c in checks):
@@ -396,13 +442,20 @@ class FaceMatcher:
             overall = "pass"
 
         embedding = None
-        if embeddings:
-            arr = np.stack(embeddings, axis=0)
-            median = np.median(arr, axis=0)
-            norm = np.linalg.norm(median)
+        if scored_embeddings:
+            high_conf = [x for x in scored_embeddings if x[1] >= 0.60]
+            pool = high_conf if high_conf else scored_embeddings
+            pool.sort(key=lambda x: x[0], reverse=True)
+            top_k = pool[: min(20, max(5, len(pool) // 3))]
+            weights = np.array([max(1e-4, x[0]) for x in top_k], dtype=np.float32)
+            vecs = np.stack([x[2] for x in top_k], axis=0)
+            agg = np.sum(vecs * weights[:, None], axis=0)
+            norm = float(np.linalg.norm(agg))
             if norm > 0:
-                median = median / norm
-            embedding = median.tolist()
+                agg = agg / norm
+            embedding = agg.tolist()
+
+        preview_b64 = _encode_face_preview(best_frame, best_face) if best_frame is not None and best_face is not None else None
 
         return VideoAnalysis(
             video_path=str(path),
@@ -416,13 +469,35 @@ class FaceMatcher:
             embedding=embedding,
             overall_quality=overall,
             reason_codes=reason_codes,
+            best_preview_b64=preview_b64,
+            frame_face_candidates=frame_face_candidates,
         )
+
+    def match_video_to_reference(self, vid_res: VideoAnalysis, ref_embedding: list[float]) -> float:
+        """1:1 сходство по top-5 лучшим кадрам (устойчиво к поворотам и посторонним в кадре)."""
+        if vid_res.frame_face_candidates:
+            per_frame_best = [
+                max(self.cosine_similarity(vec, ref_embedding) for vec in frame_vecs)
+                for frame_vecs in vid_res.frame_face_candidates
+                if frame_vecs
+            ]
+            if per_frame_best:
+                per_frame_best.sort(reverse=True)
+                top = per_frame_best[: min(5, len(per_frame_best))]
+                return float(sum(top) / len(top))
+        if vid_res.embedding is None:
+            return 0.0
+        return self.cosine_similarity(vid_res.embedding, ref_embedding)
 
     @staticmethod
     def _pick_main_face(faces, prev_bbox):
-        if prev_bbox is None:
-            return max(faces, key=lambda f: (f.bbox[2]-f.bbox[0])*(f.bbox[3]-f.bbox[1]))
-        return max(faces, key=lambda f: _iou(prev_bbox, tuple(f.bbox)))
+        def rank(f) -> float:
+            b = f.bbox
+            area = max(1.0, float((b[2] - b[0]) * (b[3] - b[1])))
+            det = float(getattr(f, "det_score", 0.5) or 0.5)
+            iou_bonus = (1.0 + 2.0 * _iou(prev_bbox, tuple(b))) if prev_bbox is not None else 1.0
+            return math.sqrt(area) * det * iou_bonus
+        return max(faces, key=rank)
 
     @staticmethod
     def cosine_similarity(a: list[float], b: list[float]) -> float:
@@ -455,11 +530,6 @@ class FaceMatcher:
         }
 
     def analyze_image(self, image_path: str | Path) -> VideoAnalysis:
-        """Анализ одного изображения (reference photo).
-
-        Находит лицо, извлекает embedding. Не применяет video-specific
-        проверки (face_presence, multiple_faces rate, lost_track).
-        """
         path = Path(image_path)
         img = cv2.imread(str(path))
         if img is None:
@@ -472,11 +542,16 @@ class FaceMatcher:
 
         h, w = img.shape[:2]
         faces = self._app.get(img)
+        if not faces:
+            pad_y, pad_x = max(32, h // 4), max(32, w // 4)
+            padded = cv2.copyMakeBorder(img, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_REPLICATE)
+            if min(h, w) < 320:
+                padded = cv2.resize(padded, (0, 0), fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            faces = self._app.get(padded)
 
         checks: list[QualityCheck] = []
         reason_codes: list[str] = []
 
-        # resolution
         short_side = min(w, h)
         res_ok = short_side >= MIN_SHORT_SIDE
         checks.append(QualityCheck(
@@ -487,7 +562,6 @@ class FaceMatcher:
         if not res_ok:
             reason_codes.append("low_resolution")
 
-        # face detection
         if len(faces) == 0:
             checks.append(QualityCheck(
                 name="face_presence", value=0.0, threshold=1.0,
@@ -507,15 +581,13 @@ class FaceMatcher:
 
         face = max(
             faces,
-            key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]),
+            key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]) * float(getattr(f, "det_score", 0.5) or 0.5),
         )
-
         checks.append(QualityCheck(
             name="face_presence", value=1.0, threshold=1.0,
             unit="ratio", status="pass",
         ))
 
-        # blur
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         blur_val = float(cv2.Laplacian(gray, cv2.CV_64F).var())
         blur_ok = blur_val >= BLUR_THRESHOLD
@@ -527,7 +599,6 @@ class FaceMatcher:
         if not blur_ok:
             reason_codes.append("high_blur")
 
-        # lighting
         light = float(gray.mean())
         light_ok = LIGHTING_BRIGHTNESS_MIN <= light <= LIGHTING_BRIGHTNESS_MAX
         checks.append(QualityCheck(
@@ -538,7 +609,6 @@ class FaceMatcher:
         if not light_ok:
             reason_codes.append("lighting_poor")
 
-        # head pose
         y, p_, r = _head_pose_from_landmarks(face)
         if y is not None:
             pose_ok = (abs(y) <= HEAD_POSE_YAW_MAX
@@ -553,7 +623,6 @@ class FaceMatcher:
             if not pose_ok:
                 reason_codes.append("head_pose_out_of_range")
 
-        # overall
         if any(c.status == "fail" for c in checks):
             overall = "fail"
         elif any(c.status == "warning" for c in checks):
@@ -561,20 +630,17 @@ class FaceMatcher:
         else:
             overall = "pass"
 
+        emb = _norm_vec(face)
         return VideoAnalysis(
             video_path=str(path),
             total_frames=1, sampled_frames=1, faces_detected=1,
             quality_checks=checks,
-            embedding=face.embedding.tolist() if face.embedding is not None else None,
+            embedding=emb.tolist() if emb is not None else None,
             overall_quality=overall,
             reason_codes=reason_codes,
         )
 
     def extract_frame_with_bbox(self, video_path: str | Path, frame_idx: int = 0) -> tuple[np.ndarray | None, dict | None]:
-        """Извлекает кадр из видео с bbox+landmarks для preview.
-
-        Возвращает (frame, info) или (None, None).
-        """
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
             return None, None
@@ -583,15 +649,20 @@ class FaceMatcher:
         cap.release()
         if not ret:
             return None, None
-
         faces = self._app.get(frame)
         if not faces:
             return frame, None
-
-        face = max(
-            faces,
-            key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]),
-        )
+        face = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
         bbox = [int(x) for x in face.bbox]
         kps = face.kps.tolist() if face.kps is not None else None
         return frame, {"bbox": bbox, "kps": kps}
+
+
+_SHARED_MATCHER: FaceMatcher | None = None
+
+
+def get_shared_matcher() -> FaceMatcher:
+    global _SHARED_MATCHER
+    if _SHARED_MATCHER is None:
+        _SHARED_MATCHER = FaceMatcher()
+    return _SHARED_MATCHER
