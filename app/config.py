@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     jwt_expire_minutes: int = 1440
     jwt_issuer: str = "ukz17"
 
+    evidence_encryption_key: str | None = None
+    max_upload_mb: int = 250
+    retention_cleanup_interval_s: int = 900
+
     @property
     def resolved_models_dir(self) -> Path:
         return self.models_dir or (self.datasets_dir / "models")

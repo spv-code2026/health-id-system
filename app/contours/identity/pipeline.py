@@ -1,4 +1,4 @@
-"""Единый неблокирующий 1:1 CV-пайплайн (ТЗ УКЗ-17)."""
+"""Единый неблокирующий 1:1 CV-пайплайн: Stage 1 (геометрия) -> Stage 2 (1:1 лицо) -> Stage 3 (PAD)."""
 from __future__ import annotations
 
 import base64
@@ -51,6 +51,7 @@ def execute_1to1_pipeline(video_path: Path, ref_path: Path) -> dict[str, Any]:
     """Синхронный инференс 1:1 (вызывается через run_in_threadpool)."""
     t0 = time.perf_counter()
     m = get_shared_matcher()
+    pad_adapter = PadAdapter()
     config_hash = compute_config_snapshot_hash()
     ref_preview = read_image_b64(ref_path)
     require_pad = settings.environment == "production"
@@ -66,20 +67,28 @@ def execute_1to1_pipeline(video_path: Path, ref_path: Path) -> dict[str, Any]:
             "decision": "not_evaluable",
             "quality_checks": [],
             "reference_quality": [c.to_dict() for c in ref_res.quality_checks],
-            "liveness": {"score": None, "status": "not_evaluable", "method": "passive_pad_v0"},
+            "liveness": {"score": None, "status": "not_evaluable", "method": "passive_temporal_pad_v1"},
             "reference_preview": ref_preview,
             "video_preview": None,
             "review_required": routed.review_required,
             "algorithm_version": f"face_{m.model_name}_v1",
-            "model_versions": {"matcher": f"{m.model_name}_v1", "pad": "not_connected"},
+            "model_versions": {"matcher": f"{m.model_name}_v1", "pad": "passive_temporal_pad_v1"},
             "config_snapshot_hash": config_hash,
             "latency_s": round(time.perf_counter() - t0, 3),
         }
 
+    # Stage 1 (глаза/нос/рот/IPD) + извлечение признаков для Stage 2 и сэмплов для Stage 3
     vid_res = m.analyze_video(video_path)
-    pad_res = PadAdapter().analyze(video_path)
+    pad_res = pad_adapter.analyze_video(video_path, vid_res.pad_samples)
     video_preview = vid_res.best_preview_b64 or extract_preview_with_bbox(m, video_path)
     vid_checks = [c.to_dict() for c in vid_res.quality_checks]
+    liveness_payload = {
+        "score": pad_res.score,
+        "status": pad_res.status,
+        "method": pad_res.method,
+        "reason": pad_res.reason,
+        "signals": pad_res.signals,
+    }
 
     if vid_res.embedding is None:
         media_invalid = "media_invalid" in vid_res.reason_codes
@@ -87,6 +96,7 @@ def execute_1to1_pipeline(video_path: Path, ref_path: Path) -> dict[str, Any]:
             quality_checks=vid_checks,
             match_score=None,
             pad_status=pad_res.status,
+            pad_score=pad_res.score,
             media_valid=not media_invalid,
             no_face=(not media_invalid),
             require_pad=require_pad,
@@ -99,37 +109,49 @@ def execute_1to1_pipeline(video_path: Path, ref_path: Path) -> dict[str, Any]:
             "decision": "not_evaluable",
             "quality_checks": vid_checks,
             "reference_quality": [c.to_dict() for c in ref_res.quality_checks],
-            "liveness": {"score": None, "status": pad_res.status, "method": "passive_pad_v0"},
+            "liveness": liveness_payload,
             "reference_preview": ref_preview,
             "video_preview": video_preview,
             "review_required": routed.review_required,
             "algorithm_version": f"face_{m.model_name}_v1",
-            "model_versions": {"matcher": f"{m.model_name}_v1", "pad": "not_connected"},
+            "model_versions": {"matcher": f"{m.model_name}_v1", "pad": pad_res.method},
             "config_snapshot_hash": config_hash,
             "latency_s": round(time.perf_counter() - t0, 3),
         }
 
+    # Stage 2: 1:1 эмбеддинг + Stage 3: решение PAD в роутере
     score = m.match_video_to_reference(vid_res, ref_res.embedding)
     routed = DecisionRouter().route(RouterInput(
         quality_checks=vid_checks,
         match_score=score,
         pad_status=pad_res.status,
+        pad_score=pad_res.score,
         require_pad=require_pad,
     ))
+    decision = (
+        "verification_pass" if routed.status == "verified"
+        else "manual_review" if routed.status == "manual_review"
+        else "not_evaluable" if routed.status == "not_evaluable"
+        else "fail"
+    )
+    reason_codes = list(routed.reason_codes)
+    if pad_res.status == "fail" and pad_res.reason not in reason_codes:
+        reason_codes.append(pad_res.reason)
+
     return {
         "status": routed.status,
-        "reason_codes": routed.reason_codes,
+        "reason_codes": reason_codes,
         "match_score": round(score, 4),
         "threshold": MATCH_THRESHOLD,
-        "decision": "verification_pass" if score >= MATCH_THRESHOLD else ("manual_review" if score >= 0.20 else "fail"),
+        "decision": decision,
         "quality_checks": vid_checks,
         "reference_quality": [c.to_dict() for c in ref_res.quality_checks],
-        "liveness": {"score": None, "status": pad_res.status, "method": "passive_pad_v0"},
+        "liveness": liveness_payload,
         "reference_preview": ref_preview,
         "video_preview": video_preview,
         "review_required": routed.review_required,
         "algorithm_version": f"face_{m.model_name}_v1",
-        "model_versions": {"matcher": f"{m.model_name}_v1", "pad": "not_connected"},
+        "model_versions": {"matcher": f"{m.model_name}_v1", "pad": pad_res.method},
         "config_snapshot_hash": config_hash,
         "latency_s": round(time.perf_counter() - t0, 3),
     }

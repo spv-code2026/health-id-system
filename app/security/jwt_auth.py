@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 from typing import Any
 
 import jwt
@@ -21,10 +22,11 @@ DEMO_USERS: dict[str, dict[str, Any]] = {
 
 
 def authenticate(username: str, password: str) -> dict[str, Any] | None:
-    user = DEMO_USERS.get(username)
+    user = DEMO_USERS.get((username or "").strip().lower())
     if user is None:
         return None
-    if user["password_hash"] != hashlib.sha256(password.encode()).hexdigest():
+    cand_hash = hashlib.sha256(password.encode("utf-8")).hexdigest()
+    if not hmac.compare_digest(user["password_hash"], cand_hash):
         return None
     return {"actor_id": user["actor_id"], "role": user["role"]}
 

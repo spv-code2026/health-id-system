@@ -1,15 +1,18 @@
 """OAuth2/JWT token endpoint для API (единый с UI auth)."""
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
 
 from app.security.auth import create_access_token
+from app.security.hardening import login_rate_limiter
 from app.security.jwt_auth import authenticate
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 
 @router.post("/token")
-async def login(form_data: OAuth2PasswordRequestForm = Depends()):
+async def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends()):
+    client_ip = request.client.host if request.client else "unknown"
+    login_rate_limiter.check(f"oauth:{client_ip}")
     user = authenticate(form_data.username, form_data.password)
     if not user:
         raise HTTPException(

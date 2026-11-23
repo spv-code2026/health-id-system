@@ -30,7 +30,13 @@ type VerifyResult = {
   reason_codes: string[];
   match_score: number | null;
   threshold: number;
-  liveness: { status: string; method?: string };
+  liveness: {
+    status: string;
+    score?: number | null;
+    method?: string;
+    reason?: string;
+    signals?: Record<string, number | null>;
+  };
   quality_checks: {
     name: string;
     value: number | null;
@@ -571,6 +577,40 @@ function VerifyResultView({ result }: { result: VerifyResult }) {
         </div>
       </div>
 
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+        {(() => {
+          const ipd = result.quality_checks.find((q) => q.name === "interpupillary_distance");
+          const geom = result.quality_checks.find((q) => q.name === "landmark_geometry");
+          const s1ok = geom?.status === "pass" && ipd?.status !== "fail";
+          const s1fail = geom?.status === "fail" || ipd?.status === "fail";
+          return (
+            <div className={cn(
+              "rounded-lg border px-4 py-2.5 flex items-center justify-between",
+              s1fail ? "border-red-500/30 bg-red-500/10 text-red-300" : s1ok ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300" : "border-amber-500/30 bg-amber-500/10 text-amber-300"
+            )}>
+              <span>1. Глаза, нос, рот и IPD</span>
+              <span className="font-mono font-semibold">{ipd?.value != null ? `${ipd.value.toFixed(0)} px` : "—"}</span>
+            </div>
+          );
+        })()}
+        <div className={cn(
+          "rounded-lg border px-4 py-2.5 flex items-center justify-between",
+          score >= threshold ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300" : score >= 0.20 ? "border-amber-500/30 bg-amber-500/10 text-amber-300" : "border-red-500/30 bg-red-500/10 text-red-300"
+        )}>
+          <span>2. Идентификация 1:1 лица</span>
+          <span className="font-mono font-semibold">{result.match_score !== null ? score.toFixed(3) : "—"}</span>
+        </div>
+        <div className={cn(
+          "rounded-lg border px-4 py-2.5 flex items-center justify-between",
+          result.liveness?.status === "pass" ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300" : result.liveness?.status === "fail" ? "border-red-500/30 bg-red-500/10 text-red-300" : "border-amber-500/30 bg-amber-500/10 text-amber-300"
+        )}>
+          <span>3. Антиспуфинг (не фото/экран)</span>
+          <span className="font-mono font-semibold">
+            {result.liveness?.status === "pass" ? "ЖИВОЙ" : result.liveness?.status === "fail" ? "ПОДМЕНА" : "Н/Д"}
+          </span>
+        </div>
+      </div>
+
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="glass rounded-xl p-5">
           <div className="text-xs text-slate-400 mb-1">1:1 Совпадение</div>
@@ -590,15 +630,32 @@ function VerifyResultView({ result }: { result: VerifyResult }) {
         </div>
 
         <div className="glass rounded-xl p-5">
-          <div className="text-xs text-slate-400 mb-1">Liveness (PAD)</div>
-          <div className="text-2xl font-semibold text-white">
-            {result.liveness?.status === "pass"
-              ? "Пройден"
+          <div className="text-xs text-slate-400 mb-1">Этап 3 · Liveness (антиспуфинг)</div>
+          <div className={cn(
+            "text-2xl font-semibold",
+            result.liveness?.status === "pass"
+              ? "text-emerald-400"
               : result.liveness?.status === "fail"
-              ? "Не пройден"
+              ? "text-red-400"
+              : "text-amber-400"
+          )}>
+            {result.liveness?.status === "pass"
+              ? "Живой человек"
+              : result.liveness?.status === "fail"
+              ? "ПОДМЕНА (фото/экран)"
               : "Не оценён"}
           </div>
-          <div className="text-xs text-slate-500 mt-2">
+          <div className="text-xs text-slate-400 mt-1 font-mono">
+            {result.liveness?.score != null ? `PAD score: ${result.liveness.score.toFixed(3)}` : "нет оценки"}
+          </div>
+          {result.liveness?.signals && (
+            <div className="text-[11px] text-slate-500 mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 font-mono">
+              {result.liveness.signals.motion_score != null && <span>динамика: {result.liveness.signals.motion_score.toFixed(2)}</span>}
+              {result.liveness.signals.screen_moire_score != null && <span>спектр: {result.liveness.signals.screen_moire_score.toFixed(2)}</span>}
+              {result.liveness.signals.bezel_score != null && <span>рамка: {result.liveness.signals.bezel_score.toFixed(2)}</span>}
+            </div>
+          )}
+          <div className="text-[11px] text-slate-500 mt-1">
             метод: {result.liveness?.method || "—"}
           </div>
         </div>

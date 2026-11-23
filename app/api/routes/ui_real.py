@@ -11,6 +11,7 @@ from app.api.routes.ui_verify import _persist_ui_result
 from app.config import settings
 from app.contours.identity.pipeline import execute_1to1_pipeline, read_image_b64
 from app.security.auth import Actor, get_actor
+from app.security.hardening import safe_resolve_under
 
 router = APIRouter(prefix="/api/v1/ui/real", tags=["ui-real"])
 
@@ -90,8 +91,8 @@ async def verify_from_archive(body: dict, actor: Actor = Depends(get_actor)):
     if not subject_ref or not video_id:
         raise HTTPException(422, "subject_ref and video_id required")
 
-    ref_path = REFS_DIR / f"{subject_ref}.jpg"
-    vid_path = VIDEOS / video_id
+    ref_path = safe_resolve_under(REFS_DIR, f"{subject_ref}.jpg")
+    vid_path = safe_resolve_under(VIDEOS, str(video_id))
     if not ref_path.exists():
         raise HTTPException(404, "reference not found")
     if not vid_path.exists():

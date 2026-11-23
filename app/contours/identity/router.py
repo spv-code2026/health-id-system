@@ -1,6 +1,6 @@
 """Decision Router для УКЗ-17.
 
-Принимает quality + match + pad + reference.
+Принимает quality (Этап 1) + match (Этап 2) + PAD/liveness (Этап 3) + reference.
 Возвращает один из 4 статусов: verified | manual_review | not_verified | not_evaluable.
 """
 from __future__ import annotations
@@ -9,12 +9,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
-# Operating point из V1 calibration
 MATCH_THRESHOLD = 0.31
-MATCH_BORDERLINE_LOW = 0.20   # серая зона
+MATCH_BORDERLINE_LOW = 0.20
 MATCH_BORDERLINE_HIGH = 0.31
 
-QUALITY_CRITICAL_CHECKS = {"face_presence", "resolution", "multiple_faces"}
+QUALITY_CRITICAL_CHECKS = {"face_presence", "resolution", "multiple_faces", "landmark_geometry"}
 FACE_PRESENCE_CRITICAL = 0.50
 FACE_PRESENCE_WARN = 0.70
 
@@ -52,7 +51,7 @@ class DecisionRouter:
     def route(self, inp: RouterInput) -> RouterOutput:
         reasons: list[str] = []
 
-        # 1. not_evaluable — сначала проверяем невозможность оценки
+        # 1. not_evaluable — невозможность оценки (файл / эталон / лицо)
         if not inp.media_valid:
             return RouterOutput("not_evaluable", ["media_invalid"], False)
         if not inp.reference_available:
@@ -64,18 +63,23 @@ class DecisionRouter:
         if inp.lost_track:
             return RouterOutput("not_evaluable", ["lost_track"], False)
 
-        # 2. critical quality
+        # 2. Этап 1: критические проверки присутствия и геометрии (глаза/нос/рот/IPD)
         qmap = {c["name"]: c for c in inp.quality_checks}
         face_presence = qmap.get("face_presence", {})
         fp_value = face_presence.get("value")
         if fp_value is not None and fp_value < FACE_PRESENCE_CRITICAL:
             return RouterOutput("not_evaluable", ["quality_low"], False)
 
-        # 3. PAD не прошёл (если есть результат)
+        if qmap.get("landmark_geometry", {}).get("status") == "fail":
+            return RouterOutput("not_evaluable", ["landmark_geometry_failed"], False)
+        if qmap.get("interpupillary_distance", {}).get("status") == "fail":
+            return RouterOutput("not_evaluable", ["ipd_too_small"], False)
+
+        # 3. Этап 3: Антиспуфинг (Fail-Closed — подмена фото/экраном блокируется сразу)
         if inp.pad_status == "fail":
             return RouterOutput("not_verified", ["liveness_failed"], False)
 
-        # 4. match — явное несовпадение (< 0.20) сразу даёт not_verified
+        # 4. Этап 2: 1:1 сходство лица
         if inp.match_score is None:
             return RouterOutput("not_evaluable", ["model_error"], False)
 

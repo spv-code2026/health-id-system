@@ -15,6 +15,7 @@ from app.contours.identity.pipeline import execute_1to1_pipeline
 from app.contours.identity.session_store import store
 from app.security.audit import AuditEvent, audit
 from app.security.auth import Actor, get_actor
+from app.security.hardening import read_upload_limited, safe_resolve_under, validate_media_magic
 from app.security.retention import RetentionClass, retention_store
 
 router = APIRouter(prefix="/api/v1/ui/verify", tags=["ui-verify"])
@@ -70,18 +71,22 @@ async def verify_upload(
     ref_tmp: str | None = None
     vid_tmp: str | None = None
     try:
+        vid_bytes = await read_upload_limited(video)
+        validate_media_magic(vid_bytes, "video")
         with tempfile.NamedTemporaryFile(suffix=Path(video.filename or "vid.mp4").suffix or ".mp4", delete=False) as fv:
-            fv.write(await video.read())
+            fv.write(vid_bytes)
             vid_tmp = fv.name
 
         if reference is not None:
+            ref_bytes = await read_upload_limited(reference, max_bytes=20 * 1024 * 1024)
+            validate_media_magic(ref_bytes, "image")
             with tempfile.NamedTemporaryFile(suffix=Path(reference.filename or "ref.jpg").suffix or ".jpg", delete=False) as fr:
-                fr.write(await reference.read())
+                fr.write(ref_bytes)
                 ref_tmp = fr.name
             ref_path = Path(ref_tmp)
             ref_label = f"upload:{Path(reference.filename or 'ref.jpg').name}"
         else:
-            ref_path = REFS_DIR / f"{subject_ref}.jpg"
+            ref_path = safe_resolve_under(REFS_DIR, f"{subject_ref}.jpg")
             if not ref_path.exists():
                 raise HTTPException(404, f"Эталон {subject_ref} не найден")
             ref_label = str(subject_ref)

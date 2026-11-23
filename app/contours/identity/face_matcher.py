@@ -1,4 +1,4 @@
-"""Face matcher + tracking + extended quality (UKZ-17, P2/P3)."""
+"""Face matcher + Stage 1 Landmark Geometry Gate + tracking + PAD sample extraction."""
 from __future__ import annotations
 
 import base64
@@ -24,10 +24,16 @@ HEAD_POSE_PITCH_MAX = 20.0
 HEAD_POSE_ROLL_MAX = 15.0
 LIGHTING_BRIGHTNESS_MIN = 40.0
 LIGHTING_BRIGHTNESS_MAX = 220.0
-OCCLUSION_MAX = 0.10
+OCCLUSION_MAX = 0.15
 SAMPLE_EVERY_N = 10
 MAX_SAMPLED_FRAMES = 120
 IOU_TRACK_THRESHOLD = 0.30
+
+# Stage 1 (глаза, нос, рот, IPD, пропорции)
+IPD_MIN_PASS = 32.0
+IPD_MIN_FAIL = 18.0
+LANDMARK_GEOMETRY_WARN = 0.60
+LANDMARK_GEOMETRY_FAIL = 0.25
 
 
 @dataclass
@@ -65,6 +71,8 @@ class VideoAnalysis:
     reason_codes: list[str] = field(default_factory=list)
     best_preview_b64: str | None = None
     frame_face_candidates: list[list[list[float]]] = field(default_factory=list)
+    pad_samples: list[dict[str, Any]] = field(default_factory=list)
+    fps: float = 25.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -125,21 +133,122 @@ def _head_pose_from_landmarks(face) -> tuple[float | None, float | None, float |
         return None, None, None
 
 
+def _patch_std(gray: np.ndarray, cx: float, cy: float, r: int) -> tuple[float, float]:
+    h, w = gray.shape[:2]
+    x1, x2 = max(0, int(cx) - r), min(w, int(cx) + r + 1)
+    y1, y2 = max(0, int(cy) - r), min(h, int(cy) + r + 1)
+    if x2 <= x1 or y2 <= y1:
+        return 0.0, 0.0
+    patch = gray[y1:y2, x1:x2]
+    return float(patch.mean()), float(patch.std())
+
+
+def evaluate_stage1_geometry(face, gray: np.ndarray | None = None) -> dict[str, Any]:
+    """Этап 1: проверка ключевых точек (глаза, нос, рот), IPD и геометрии лица."""
+    kps = getattr(face, "kps", None)
+    bbox = getattr(face, "bbox", None)
+    if kps is None or bbox is None or len(kps) < 5:
+        return {
+            "landmarks_valid": False,
+            "parts_visible": False,
+            "stage1_pass": False,
+            "stage1_strict": False,
+            "ipd_px": None,
+            "yaw": None,
+            "pitch": None,
+            "roll": None,
+            "occlusion": 1.0,
+        }
+
+    kps_arr = np.asarray(kps, dtype=np.float32)
+    if kps_arr.shape != (5, 2) or not np.all(np.isfinite(kps_arr)):
+        return {
+            "landmarks_valid": False,
+            "parts_visible": False,
+            "stage1_pass": False,
+            "stage1_strict": False,
+            "ipd_px": None,
+            "yaw": None,
+            "pitch": None,
+            "roll": None,
+            "occlusion": 1.0,
+        }
+
+    le, re, nose, ml, mr = kps_arr
+    x1, y1, x2, y2 = [float(v) for v in bbox]
+    bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+
+    ipd_px = float(math.hypot(float(re[0] - le[0]), float(re[1] - le[1])))
+    mouth_w = float(math.hypot(float(mr[0] - ml[0]), float(mr[1] - ml[1])))
+    eye_mid_y = float((le[1] + re[1]) * 0.5)
+    mouth_mid_y = float((ml[1] + mr[1]) * 0.5)
+    eye_to_mouth_y = mouth_mid_y - eye_mid_y
+
+    # Точки должны быть внутри bbox (с небольшим допуском на поворот) и анатомически упорядочены
+    mx, my = 0.18 * bw, 0.18 * bh
+    in_box = bool(
+        np.all(kps_arr[:, 0] >= x1 - mx)
+        and np.all(kps_arr[:, 0] <= x2 + mx)
+        and np.all(kps_arr[:, 1] >= y1 - my)
+        and np.all(kps_arr[:, 1] <= y2 + my)
+    )
+    order_ok = bool(
+        le[0] < re[0]
+        and ml[0] < mr[0]
+        and eye_to_mouth_y > 0.30 * max(ipd_px, 1.0)
+        and eye_mid_y < nose[1] < mouth_mid_y
+    )
+    nose_vert = (float(nose[1]) - eye_mid_y) / max(eye_to_mouth_y, 1e-6)
+    mouth_ratio = mouth_w / max(ipd_px, 1e-6)
+    proportions_ok = bool(
+        ipd_px >= IPD_MIN_FAIL
+        and 0.18 <= nose_vert <= 0.85
+        and 0.35 <= mouth_ratio <= 1.55
+    )
+    landmarks_valid = bool(in_box and order_ok and proportions_ok)
+
+    parts_visible = True
+    occ = 0.0 if 0.60 <= (bw / bh) <= 0.95 else min(0.25, abs((bw / bh) - 0.775))
+    if gray is not None and ipd_px >= IPD_MIN_FAIL:
+        r_eye = max(3, int(0.16 * ipd_px))
+        r_mouth = max(4, int(0.20 * ipd_px))
+        _, std_le = _patch_std(gray, float(le[0]), float(le[1]), r_eye)
+        _, std_re = _patch_std(gray, float(re[0]), float(re[1]), r_eye)
+        _, std_n = _patch_std(gray, float(nose[0]), float(nose[1]), r_eye)
+        _, std_m = _patch_std(gray, float((ml[0] + mr[0]) * 0.5), mouth_mid_y, r_mouth)
+        low_contrast_zones = sum(1 for s in (std_le, std_re, std_n, std_m) if s < 2.2)
+        if low_contrast_zones >= 2:
+            parts_visible = False
+            occ = max(occ, min(1.0, low_contrast_zones / 4.0))
+
+    yaw, pitch, roll = _head_pose_from_landmarks(face)
+    pose_ok = bool(
+        yaw is not None
+        and pitch is not None
+        and roll is not None
+        and abs(yaw) <= HEAD_POSE_YAW_MAX
+        and abs(pitch) <= HEAD_POSE_PITCH_MAX
+        and abs(roll) <= HEAD_POSE_ROLL_MAX
+    )
+
+    stage1_pass = bool(landmarks_valid and parts_visible and ipd_px >= IPD_MIN_PASS)
+    stage1_strict = bool(stage1_pass and pose_ok)
+    return {
+        "landmarks_valid": landmarks_valid,
+        "parts_visible": parts_visible,
+        "stage1_pass": stage1_pass,
+        "stage1_strict": stage1_strict,
+        "ipd_px": ipd_px,
+        "yaw": yaw,
+        "pitch": pitch,
+        "roll": roll,
+        "occlusion": occ,
+    }
+
+
 def _lighting_score(frame: np.ndarray) -> float | None:
     try:
         return float(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).mean())
-    except Exception:
-        return None
-
-
-def _occlusion_ratio(face) -> float | None:
-    try:
-        bbox = face.bbox
-        w, h = float(bbox[2] - bbox[0]), float(bbox[3] - bbox[1])
-        if w <= 0 or h <= 0:
-            return None
-        aspect = w / h
-        return 0.0 if 0.65 <= aspect <= 0.90 else min(0.30, abs(aspect - 0.775))
     except Exception:
         return None
 
@@ -154,6 +263,71 @@ def _encode_face_preview(frame: np.ndarray, face) -> str | None:
             cv2.circle(vis, (int(kp[0]), int(kp[1])), 5, (0, 255, 128), -1)
     ok, buf = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 85])
     return base64.b64encode(buf.tobytes()).decode("ascii") if ok else None
+
+
+def _extract_pad_sample(
+    frame: np.ndarray,
+    gray: np.ndarray,
+    face,
+    geom: dict[str, Any],
+    frame_idx: int,
+    fps: float,
+) -> dict[str, Any] | None:
+    kps = getattr(face, "kps", None)
+    if kps is None or len(kps) < 5 or geom.get("ipd_px") is None:
+        return None
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = [float(v) for v in face.bbox]
+    bw, bh = max(8.0, x2 - x1), max(8.0, y2 - y1)
+
+    # 1. Кроп лица 128x128 для частотного анализа экрана/текстуры
+    fx1, fy1 = max(0, int(x1)), max(0, int(y1))
+    fx2, fy2 = min(w, int(x2)), min(h, int(y2))
+    if fx2 <= fx1 + 8 or fy2 <= fy1 + 8:
+        return None
+    face_crop = cv2.resize(frame[fy1:fy2, fx1:fx2], (128, 128), interpolation=cv2.INTER_AREA)
+
+    # 2. Расширенный контекстный кроп 160x160 (для поиска рамок телефона/листа вокруг лица)
+    cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+    ew, eh = bw * 1.85, bh * 1.85
+    cx1, cy1 = max(0, int(cx - ew * 0.5)), max(0, int(cy - eh * 0.5))
+    cx2, cy2 = min(w, int(cx + ew * 0.5)), min(h, int(cy + eh * 0.5))
+    ctx_crop = cv2.resize(frame[cy1:cy2, cx1:cx2], (160, 160), interpolation=cv2.INTER_AREA)
+
+    # Координаты лица внутри ctx_crop (для маскирования самого лица при поиске рамок)
+    scale_x = 160.0 / max(1, cx2 - cx1)
+    scale_y = 160.0 / max(1, cy2 - cy1)
+    inner_box_in_ctx = [
+        int(max(0, (x1 - cx1) * scale_x)),
+        int(max(0, (y1 - cy1) * scale_y)),
+        int(min(160, (x2 - cx1) * scale_x)),
+        int(min(160, (y2 - cy1) * scale_y)),
+    ]
+
+    # Яркость глаз, нормализованная по щекам (устойчиво к изменению освещения комнаты)
+    kps_arr = np.asarray(kps, dtype=np.float32)
+    ipd = float(geom["ipd_px"])
+    r_eye = max(3, int(0.16 * ipd))
+    le_mean, _ = _patch_std(gray, float(kps_arr[0][0]), float(kps_arr[0][1]), r_eye)
+    re_mean, _ = _patch_std(gray, float(kps_arr[1][0]), float(kps_arr[1][1]), r_eye)
+    cheek_y = float(kps_arr[2][1])
+    lc_mean, _ = _patch_std(gray, float(kps_arr[0][0]), cheek_y, r_eye)
+    rc_mean, _ = _patch_std(gray, float(kps_arr[1][0]), cheek_y, r_eye)
+    cheek_avg = max(10.0, (lc_mean + rc_mean) * 0.5)
+    eye_luma_ratio = ((le_mean + re_mean) * 0.5) / cheek_avg
+
+    return {
+        "frame_idx": frame_idx,
+        "timestamp_s": frame_idx / max(fps, 1.0),
+        "face_crop": face_crop,
+        "ctx_crop": ctx_crop,
+        "inner_box_in_ctx": inner_box_in_ctx,
+        "kps": kps_arr,
+        "ipd_px": ipd,
+        "yaw": geom["yaw"],
+        "pitch": geom["pitch"],
+        "eye_luma_ratio": float(eye_luma_ratio),
+    }
 
 
 class FaceMatcher:
@@ -196,6 +370,9 @@ class FaceMatcher:
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
+        if fps <= 0 or not math.isfinite(fps):
+            fps = 25.0
         step = max(SAMPLE_EVERY_N, total_frames // MAX_SAMPLED_FRAMES) if total_frames > 0 else SAMPLE_EVERY_N
 
         sampled = 0
@@ -204,12 +381,15 @@ class FaceMatcher:
         lost_track_frames = 0
         no_face_frames = 0
 
-        scored_embeddings: list[tuple[float, float, np.ndarray]] = []
+        scored_embeddings: list[tuple[float, float, bool, np.ndarray]] = []
         frame_face_candidates: list[list[list[float]]] = []
         blurs: list[float] = []
         poses: list[tuple[float, float, float]] = []
         lightings: list[float] = []
         occlusions: list[float] = []
+        ipds: list[float] = []
+        geometry_ok_count = 0
+        pad_samples_raw: list[dict[str, Any]] = []
 
         main_bbox: tuple | None = None
         best_q = -1.0
@@ -225,6 +405,7 @@ class FaceMatcher:
             if frame_idx % step == 0:
                 sampled += 1
                 faces = self._app.get(frame)
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if faces else None
 
                 chosen = None
                 if len(faces) == 0:
@@ -244,24 +425,30 @@ class FaceMatcher:
                     faces_found += 1
 
                 if faces:
-                    hc_vecs = []
-                    all_vecs = []
+                    s1_strict_vecs: list[list[float]] = []
+                    s1_pass_vecs: list[list[float]] = []
+                    hc_vecs: list[list[float]] = []
+                    all_vecs: list[list[float]] = []
                     for f in faces:
                         v = _norm_vec(f)
                         if v is None:
                             continue
                         ds = float(getattr(f, "det_score", 0.7) or 0.7)
+                        g = evaluate_stage1_geometry(f, gray)
                         vl = v.tolist()
                         all_vecs.append(vl)
                         if ds >= 0.65:
                             hc_vecs.append(vl)
-                    if hc_vecs:
-                        frame_face_candidates.append(hc_vecs)
-                    elif all_vecs:
-                        frame_face_candidates.append(all_vecs)
+                        if g["stage1_pass"] and ds >= 0.60:
+                            s1_pass_vecs.append(vl)
+                        if g["stage1_strict"] and ds >= 0.65:
+                            s1_strict_vecs.append(vl)
 
-                if chosen is not None:
-                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    chosen_list = s1_strict_vecs or s1_pass_vecs or hc_vecs or all_vecs
+                    if chosen_list:
+                        frame_face_candidates.append(chosen_list)
+
+                if chosen is not None and gray is not None:
                     frame_blur = float(cv2.Laplacian(gray, cv2.CV_64F).var())
                     blurs.append(frame_blur)
 
@@ -269,32 +456,45 @@ class FaceMatcher:
                     roi = gray[min(by1, height):min(by2, height), min(bx1, width):min(bx2, width)]
                     face_blur = float(cv2.Laplacian(roi, cv2.CV_64F).var()) if roi.size > 0 else frame_blur
 
-                    y, p_, r = _head_pose_from_landmarks(chosen)
-                    if y is not None:
-                        poses.append((y, p_, r))
+                    geom = evaluate_stage1_geometry(chosen, gray)
+                    if geom["ipd_px"] is not None:
+                        ipds.append(float(geom["ipd_px"]))
+                    if geom["landmarks_valid"] and geom["parts_visible"]:
+                        geometry_ok_count += 1
+                    if geom["yaw"] is not None:
+                        poses.append((geom["yaw"], geom["pitch"], geom["roll"]))
+                    occlusions.append(float(geom["occlusion"]))
 
                     light = _lighting_score(frame)
                     if light is not None:
                         lightings.append(light)
 
-                    occ = _occlusion_ratio(chosen)
-                    if occ is not None:
-                        occlusions.append(occ)
+                    if len(pad_samples_raw) < 40:
+                        ps = _extract_pad_sample(frame, gray, chosen, geom, frame_idx, fps)
+                        if ps is not None:
+                            pad_samples_raw.append(ps)
+                    elif len(pad_samples_raw) >= 40 and (frame_idx % (step * 2) == 0):
+                        # Разрежаем при очень длинных видео, сохраняя покрытие до конца ролика
+                        ps = _extract_pad_sample(frame, gray, chosen, geom, frame_idx, fps)
+                        if ps is not None:
+                            pad_samples_raw.append(ps)
 
                     emb = _norm_vec(chosen)
                     if emb is not None:
                         det_score = float(getattr(chosen, "det_score", 0.7) or 0.7)
                         area = max(1.0, float((bx2 - bx1) * (by2 - by1)))
                         pose_w = 1.0
-                        if y is not None and p_ is not None:
-                            pose_w = max(0.15, 1.0 - (abs(y) / 45.0 + abs(p_) / 35.0) * 0.5)
+                        if geom["yaw"] is not None and geom["pitch"] is not None:
+                            pose_w = max(0.15, 1.0 - (abs(geom["yaw"]) / 45.0 + abs(geom["pitch"]) / 35.0) * 0.5)
+                        s1_bonus = 1.5 if geom["stage1_strict"] else (1.1 if geom["stage1_pass"] else 0.4)
                         q_weight = (
                             (det_score ** 2)
                             * pose_w
+                            * s1_bonus
                             * min(2.0, math.sqrt(area) / 100.0)
                             * min(2.0, max(0.2, face_blur / 60.0))
                         )
-                        scored_embeddings.append((q_weight, det_score, emb))
+                        scored_embeddings.append((q_weight, det_score, geom["stage1_pass"], emb))
                         if q_weight > best_q:
                             best_q = q_weight
                             best_frame = frame.copy()
@@ -303,6 +503,12 @@ class FaceMatcher:
             frame_idx += 1
 
         cap.release()
+
+        if len(pad_samples_raw) > 24:
+            idxs = np.linspace(0, len(pad_samples_raw) - 1, 24, dtype=int)
+            pad_samples = [pad_samples_raw[int(i)] for i in idxs]
+        else:
+            pad_samples = pad_samples_raw
 
         checks: list[QualityCheck] = []
         reason_codes: list[str] = []
@@ -337,6 +543,42 @@ class FaceMatcher:
                 threshold=FACE_PRESENCE_WARN, unit="ratio", status="not_evaluable",
             ))
             reason_codes.append("no_face")
+
+        # Stage 1 checks: IPD + геометрия глаза/нос/рот
+        if ipds:
+            ipd_med = float(np.median(ipds))
+            ipd_status = "pass" if ipd_med >= IPD_MIN_PASS else ("warning" if ipd_med >= IPD_MIN_FAIL else "fail")
+            checks.append(QualityCheck(
+                name="interpupillary_distance", value=round(ipd_med, 1),
+                threshold=IPD_MIN_PASS, unit="px", status=ipd_status,
+            ))
+            if ipd_status != "pass":
+                reason_codes.append("ipd_too_small")
+        else:
+            checks.append(QualityCheck(
+                name="interpupillary_distance", value=None,
+                threshold=IPD_MIN_PASS, unit="px", status="not_evaluable",
+            ))
+
+        if faces_found > 0:
+            geom_ratio = geometry_ok_count / faces_found
+            if geom_ratio >= LANDMARK_GEOMETRY_WARN:
+                gst = "pass"
+            elif geom_ratio >= LANDMARK_GEOMETRY_FAIL:
+                gst = "warning"
+                reason_codes.append("landmark_geometry_borderline")
+            else:
+                gst = "fail"
+                reason_codes.append("landmark_geometry_failed")
+            checks.append(QualityCheck(
+                name="landmark_geometry", value=round(geom_ratio, 4),
+                threshold=LANDMARK_GEOMETRY_WARN, unit="ratio", status=gst,
+            ))
+        else:
+            checks.append(QualityCheck(
+                name="landmark_geometry", value=None,
+                threshold=LANDMARK_GEOMETRY_WARN, unit="ratio", status="not_evaluable",
+            ))
 
         if sampled > 0:
             mf_rate = multiple_faces_frames / sampled
@@ -443,12 +685,13 @@ class FaceMatcher:
 
         embedding = None
         if scored_embeddings:
+            s1_pool = [x for x in scored_embeddings if x[2] and x[1] >= 0.60]
             high_conf = [x for x in scored_embeddings if x[1] >= 0.60]
-            pool = high_conf if high_conf else scored_embeddings
+            pool = s1_pool or high_conf or scored_embeddings
             pool.sort(key=lambda x: x[0], reverse=True)
             top_k = pool[: min(20, max(5, len(pool) // 3))]
             weights = np.array([max(1e-4, x[0]) for x in top_k], dtype=np.float32)
-            vecs = np.stack([x[2] for x in top_k], axis=0)
+            vecs = np.stack([x[3] for x in top_k], axis=0)
             agg = np.sum(vecs * weights[:, None], axis=0)
             norm = float(np.linalg.norm(agg))
             if norm > 0:
@@ -471,10 +714,12 @@ class FaceMatcher:
             reason_codes=reason_codes,
             best_preview_b64=preview_b64,
             frame_face_candidates=frame_face_candidates,
+            pad_samples=pad_samples,
+            fps=fps,
         )
 
     def match_video_to_reference(self, vid_res: VideoAnalysis, ref_embedding: list[float]) -> float:
-        """1:1 сходство по top-5 лучшим кадрам (устойчиво к поворотам и посторонним в кадре)."""
+        """1:1 сходство по top-5 лучшим кадрам (только среди кандидатов Stage 1 при их наличии)."""
         if vid_res.frame_face_candidates:
             per_frame_best = [
                 max(self.cosine_similarity(vec, ref_embedding) for vec in frame_vecs)
@@ -589,6 +834,19 @@ class FaceMatcher:
         ))
 
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        geom = evaluate_stage1_geometry(face, None)
+        if geom["ipd_px"] is not None:
+            checks.append(QualityCheck(
+                name="interpupillary_distance", value=round(float(geom["ipd_px"]), 1),
+                threshold=24.0, unit="px",
+                status="pass" if geom["ipd_px"] >= 24.0 else "warning",
+            ))
+        checks.append(QualityCheck(
+            name="landmark_geometry", value=1.0 if geom["landmarks_valid"] else 0.0,
+            threshold=1.0, unit="ratio",
+            status="pass" if geom["landmarks_valid"] else "warning",
+        ))
+
         blur_val = float(cv2.Laplacian(gray, cv2.CV_64F).var())
         blur_ok = blur_val >= BLUR_THRESHOLD
         checks.append(QualityCheck(
@@ -609,7 +867,7 @@ class FaceMatcher:
         if not light_ok:
             reason_codes.append("lighting_poor")
 
-        y, p_, r = _head_pose_from_landmarks(face)
+        y, p_, r = geom["yaw"], geom["pitch"], geom["roll"]
         if y is not None:
             pose_ok = (abs(y) <= HEAD_POSE_YAW_MAX
                        and abs(p_) <= HEAD_POSE_PITCH_MAX

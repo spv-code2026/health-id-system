@@ -1,3 +1,5 @@
+import asyncio
+import contextlib
 import logging
 from contextlib import asynccontextmanager
 
@@ -21,7 +23,8 @@ from app.config import settings
 from app.contours.identity.face_matcher import get_shared_matcher
 from app.contours.identity.session_store import VerificationSessionModel  # noqa: F401
 from app.security.audit import AuditEventModel  # noqa: F401
-from app.security.retention import RetentionItemModel, ReviewEvidenceModel  # noqa: F401
+from app.security.hardening import SecurityHeadersMiddleware
+from app.security.retention import RetentionItemModel, ReviewEvidenceModel, retention_store  # noqa: F401
 
 
 def _setup_logging() -> None:
@@ -38,6 +41,19 @@ _setup_logging()
 logger = logging.getLogger(__name__)
 
 
+async def _retention_cleanup_worker() -> None:
+    while True:
+        try:
+            await asyncio.sleep(max(30, int(settings.retention_cleanup_interval_s)))
+            report = await retention_store.adelete_expired()
+            if report.deleted_count > 0:
+                logger.info("auto_retention_cleanup deleted=%d", report.deleted_count)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("auto_retention_cleanup_error: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info(
@@ -50,9 +66,11 @@ async def lifespan(app: FastAPI):
     )
 
     if settings.allow_real_data and settings.environment == "synthetic":
-        raise RuntimeError(
-            "FATAL: real data flag cannot be enabled in synthetic environment"
-        )
+        raise RuntimeError("FATAL: real data flag cannot be enabled in synthetic environment")
+
+    if settings.environment == "production":
+        if settings.jwt_secret.startswith("ukz17-dev-secret") or len(settings.jwt_secret) < 32:
+            raise RuntimeError("FATAL: HID_JWT_SECRET must be replaced with >=32 byte secret in production")
 
     if engine is not None:
         try:
@@ -69,11 +87,16 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logger.warning("face_matcher_lazy_fallback: %s", exc)
 
-    yield
-
-    if engine is not None:
-        await engine.dispose()
-    logger.info("app_stopped")
+    cleanup_task = asyncio.create_task(_retention_cleanup_worker())
+    try:
+        yield
+    finally:
+        cleanup_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await cleanup_task
+        if engine is not None:
+            await engine.dispose()
+        logger.info("app_stopped")
 
 
 def create_app() -> FastAPI:
@@ -83,6 +106,7 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
         docs_url="/docs" if settings.environment != "production" else None,
     )
+    app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://localhost:3000", "http://localhost:3001"],

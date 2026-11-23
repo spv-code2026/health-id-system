@@ -2,7 +2,7 @@
 
 По ТЗ УКЗ-17:
 - Raw video/frames: 0 часов (сразу удаляются)
-- Temporary review buffer: 24 часа (approved policy)
+- Temporary review buffer: 24 часа (approved policy, шифруется at rest)
 - Face embeddings: 0 часов (не хранятся в MVP)
 - Audit log: append-only (не удаляется автоматически)
 """
@@ -19,6 +19,7 @@ from sqlalchemy import DateTime, String, Text, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.common.db import AsyncSessionLocal, Base
+from app.security.hardening import decrypt_sensitive, encrypt_sensitive
 
 logger = logging.getLogger(__name__)
 
@@ -222,11 +223,7 @@ class RetentionStore:
             if hours == 0 or (now - created) >= timedelta(hours=hours):
                 item.deleted_at = now.isoformat()
                 deleted.append(item.to_dict())
-                logger.info(
-                    "retention_deleted item_id=%s class=%s",
-                    item.item_id,
-                    item.retention_class.value,
-                )
+                logger.info("retention_deleted item_id=%s class=%s", item.item_id, item.retention_class.value)
 
         for ev in self._evidence.values():
             if ev["deleted_at"] is None and _as_utc(ev["expires_at"]) <= now:
@@ -298,10 +295,12 @@ class RetentionStore:
     ) -> None:
         now = datetime.now(timezone.utc)
         expires = now + timedelta(hours=ttl_hours)
+        enc_ref = encrypt_sensitive(reference_preview)
+        enc_vid = encrypt_sensitive(video_preview)
         if self.use_memory:
             self._evidence[session_id] = {
-                "reference_preview": reference_preview,
-                "video_preview": video_preview,
+                "reference_preview": enc_ref,
+                "video_preview": enc_vid,
                 "created_at": now,
                 "expires_at": expires,
                 "deleted_at": None,
@@ -316,16 +315,16 @@ class RetentionStore:
                 db.add(
                     ReviewEvidenceModel(
                         session_id=session_id,
-                        reference_preview_b64=reference_preview,
-                        video_preview_b64=video_preview,
+                        reference_preview_b64=enc_ref,
+                        video_preview_b64=enc_vid,
                         created_at=now,
                         expires_at=expires,
                         deleted_at=None,
                     )
                 )
             else:
-                existing.reference_preview_b64 = reference_preview
-                existing.video_preview_b64 = video_preview
+                existing.reference_preview_b64 = enc_ref
+                existing.video_preview_b64 = enc_vid
                 existing.created_at = now
                 existing.expires_at = expires
                 existing.deleted_at = None
@@ -371,8 +370,8 @@ class RetentionStore:
                 "session_id": session_id,
                 "available": True,
                 "expired": False,
-                "reference_preview": ev["reference_preview"],
-                "video_preview": ev["video_preview"],
+                "reference_preview": decrypt_sensitive(ev["reference_preview"]),
+                "video_preview": decrypt_sensitive(ev["video_preview"]),
                 "expires_at": exp.isoformat(),
             }
 
@@ -402,8 +401,8 @@ class RetentionStore:
                 "session_id": session_id,
                 "available": True,
                 "expired": False,
-                "reference_preview": ev.reference_preview_b64,
-                "video_preview": ev.video_preview_b64,
+                "reference_preview": decrypt_sensitive(ev.reference_preview_b64),
+                "video_preview": decrypt_sensitive(ev.video_preview_b64),
                 "expires_at": exp.isoformat(),
             }
 

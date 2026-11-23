@@ -11,6 +11,7 @@ export const STATUS_COLORS: Record<string, string> = {
   manual_review: "text-amber-400 bg-amber-500/10 border-amber-500/20",
   not_verified: "text-red-400 bg-red-500/10 border-red-500/20",
   not_evaluable: "text-slate-400 bg-slate-500/10 border-slate-500/20",
+  created: "text-slate-300 bg-slate-500/10 border-slate-500/20",
 };
 
 export const STATUS_PIE_COLORS: Record<string, string> = {
@@ -31,11 +32,18 @@ export const REASON_RU: Record<string, string> = {
   lost_track: "Потеря трека лица",
   reference_unavailable: "Эталон недоступен",
   media_invalid: "Видео повреждено",
-  liveness_failed: "Liveness не пройден",
+  liveness_failed: "Обнаружена подмена (фото/экран)",
+  static_photo_detected: "Подмена: статичное фото без мимики и моргания",
+  print_or_screen_detected: "Подмена: плоское фото / рамка устройства",
+  replay_screen_detected: "Подмена: экран с муаром и рамкой",
+  spoof_detected: "Подмена: атака предъявления",
+  ipd_too_small: "Малое межзрачковое расстояние (IPD)",
+  landmark_geometry_borderline: "Нестабильные точки глаза/нос/рот",
+  landmark_geometry_failed: "Нарушена геометрия (глаза/нос/рот)",
   head_pose_out_of_range: "Наклон головы вне нормы",
   high_blur: "Размытость изображения",
   lighting_poor: "Плохое освещение",
-  occlusion_high: "Лицо перекрыто",
+  occlusion_high: "Перекрытие глаз/носа/рта",
   borderline_face_presence: "Мало кадров с лицом",
   low_resolution: "Низкое разрешение",
 };
@@ -43,6 +51,8 @@ export const REASON_RU: Record<string, string> = {
 export const QUALITY_NAMES_RU: Record<string, string> = {
   resolution: "Разрешение",
   face_presence: "Наличие лица",
+  interpupillary_distance: "Межзрачковое (IPD)",
+  landmark_geometry: "Глаза / нос / рот",
   multiple_faces: "Несколько лиц",
   lost_track: "Потеря трека",
   blur: "Размытость",
