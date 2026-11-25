@@ -146,14 +146,14 @@ def _patch_std(gray: np.ndarray, cx: float, cy: float, r: int) -> tuple[float, f
 
 
 
-GEOMETRY_MATCH_PASS = 0.575
-GEOMETRY_MATCH_WARN = 0.560
+GEOMETRY_MATCH_PASS = 0.576
+GEOMETRY_MATCH_WARN = 0.570
 
 
 def _part_signed_grad(gray_roi: np.ndarray, size: tuple[int, int]) -> np.ndarray | None:
     if gray_roi is None or gray_roi.size < 16:
         return None
-    g = gray_roi.astype(np.float32)
+    g = cv2.GaussianBlur(gray_roi.astype(np.float32), (5, 5), 1.4)
     g = (g - float(g.mean())) / (float(g.std()) + 1e-5)
     gx = cv2.resize(cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3), size, interpolation=cv2.INTER_AREA).ravel()
     gy = cv2.resize(cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3), size, interpolation=cv2.INTER_AREA).ravel()
