@@ -322,7 +322,7 @@ class PadAdapter:
         }
 
         # Жёсткие детекторы подмены (Fail-Closed)
-        if len(samples) >= 5 and dyn["prop_std"] < 0.0055 and dyn["eye_luma_std"] < 0.015 and pose_span < 2.5:
+        if len(samples) >= 3 and dyn["prop_std"] < 0.0075 and dyn["eye_luma_std"] < 0.016 and pose_span < 2.5:
             score = round(min(0.24, 0.4 * dyn["motion_score"] + 0.3 * moire_score + 0.3 * bezel_score), 3)
             return PadResult(
                 status="fail",
@@ -335,7 +335,7 @@ class PadAdapter:
                 notes="Обнаружена статичная подмена без естественной мимики, моргания и 3D-движения.",
             )
 
-        if len(samples) >= 5 and dyn["prop_std"] < 0.0075 and dyn["eye_luma_std"] < 0.016 and bezel_score <= 0.65:
+        if len(samples) >= 3 and dyn["prop_std"] < 0.0085 and dyn["eye_luma_std"] < 0.018 and bezel_score <= 0.65:
             score = round(min(0.28, 0.4 * dyn["motion_score"] + 0.3 * moire_score + 0.3 * bezel_score), 3)
             return PadResult(
                 status="fail",
@@ -366,7 +366,7 @@ class PadAdapter:
             (0.40, dyn["motion_score"]),
             (0.25, moire_score),
             (0.20, bezel_score),
-            (0.15, parallax_score if parallax_score is not None else max(0.55, dyn["motion_score"])),
+            (0.15, parallax_score if parallax_score is not None else min(0.45, dyn["motion_score"])),
         ]
         total_score = sum(w * val for w, val in components)
         if onnx_score is not None:
