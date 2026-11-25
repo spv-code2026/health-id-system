@@ -119,6 +119,18 @@ def execute_1to1_pipeline(video_path: Path, ref_path: Path) -> dict[str, Any]:
             "latency_s": round(time.perf_counter() - t0, 3),
         }
 
+    # Stage 1b: 1:1 сравнение геометрии глаз/носа/рта эталона и камеры
+    geom_match = m.match_geometry_to_reference(vid_res, ref_res)
+    if geom_match["score"] is not None:
+        vid_checks.append({
+            "name": "geometry_match",
+            "value": geom_match["score"],
+            "threshold": 0.56,
+            "unit": "ratio",
+            "status": geom_match["status"],
+            "calibration_ref": "identity_v1",
+        })
+
     # Stage 2: 1:1 эмбеддинг + Stage 3: решение PAD в роутере
     score = m.match_video_to_reference(vid_res, ref_res.embedding)
     routed = DecisionRouter().route(RouterInput(
@@ -137,6 +149,8 @@ def execute_1to1_pipeline(video_path: Path, ref_path: Path) -> dict[str, Any]:
     reason_codes = list(routed.reason_codes)
     if pad_res.status == "fail" and pad_res.reason not in reason_codes:
         reason_codes.append(pad_res.reason)
+    if geom_match["status"] == "fail" and routed.status != "verified" and "geometry_mismatch" not in reason_codes:
+        reason_codes.append("geometry_mismatch")
 
     return {
         "status": routed.status,
@@ -144,6 +158,7 @@ def execute_1to1_pipeline(video_path: Path, ref_path: Path) -> dict[str, Any]:
         "match_score": round(score, 4),
         "threshold": MATCH_THRESHOLD,
         "decision": decision,
+        "geometry_match": geom_match,
         "quality_checks": vid_checks,
         "reference_quality": [c.to_dict() for c in ref_res.quality_checks],
         "liveness": liveness_payload,

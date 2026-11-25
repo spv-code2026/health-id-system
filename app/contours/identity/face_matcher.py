@@ -73,6 +73,7 @@ class VideoAnalysis:
     frame_face_candidates: list[list[list[float]]] = field(default_factory=list)
     pad_samples: list[dict[str, Any]] = field(default_factory=list)
     fps: float = 25.0
+    geom_signatures: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -142,6 +143,118 @@ def _patch_std(gray: np.ndarray, cx: float, cy: float, r: int) -> tuple[float, f
     patch = gray[y1:y2, x1:x2]
     return float(patch.mean()), float(patch.std())
 
+
+
+
+GEOMETRY_MATCH_PASS = 0.575
+GEOMETRY_MATCH_WARN = 0.560
+
+
+def _part_signed_grad(gray_roi: np.ndarray, size: tuple[int, int]) -> np.ndarray | None:
+    if gray_roi is None or gray_roi.size < 16:
+        return None
+    g = gray_roi.astype(np.float32)
+    g = (g - float(g.mean())) / (float(g.std()) + 1e-5)
+    gx = cv2.resize(cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3), size, interpolation=cv2.INTER_AREA).ravel()
+    gy = cv2.resize(cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3), size, interpolation=cv2.INTER_AREA).ravel()
+    v = np.concatenate([gx, gy]).astype(np.float32)
+    n = float(np.linalg.norm(v))
+    return (v / (n + 1e-6)) if n > 0 else None
+
+
+def extract_geometry_signature(
+    face,
+    bgr_img: np.ndarray | None = None,
+    aligned_gray: np.ndarray | None = None,
+) -> dict[str, Any] | None:
+    """Извлекает 3D/2D геометрию и локальные градиентные признаки глаз, носа и рта."""
+    lmk106 = getattr(face, "landmark_2d_106", None)
+    lmk3d = getattr(face, "landmark_3d_68", None)
+    kps = getattr(face, "kps", None)
+    if kps is None or len(kps) < 5:
+        return None
+    kps_arr = np.asarray(kps, dtype=np.float32)
+    le, re = kps_arr[0], kps_arr[1]
+    eye_vec = re - le
+    ipd = float(np.linalg.norm(eye_vec))
+    if ipd < 12.0:
+        return None
+    yaw, pitch, _ = _head_pose_from_landmarks(face)
+
+    pts3 = None
+    if lmk3d is not None and len(lmk3d) >= 68:
+        arr3 = np.asarray(lmk3d, dtype=np.float32)
+        arr3 = arr3 - arr3.mean(axis=0, keepdims=True)
+        n3 = float(np.sqrt(np.mean(np.sum(arr3 ** 2, axis=1))))
+        if n3 > 0:
+            pts3 = arr3 / n3
+
+    pts2n = None
+    feats = None
+    if lmk106 is not None and len(lmk106) >= 106:
+        pts2 = np.asarray(lmk106, dtype=np.float32)
+        ang = -math.atan2(float(eye_vec[1]), float(eye_vec[0]))
+        R = np.array([[math.cos(ang), -math.sin(ang)], [math.sin(ang), math.cos(ang)]], dtype=np.float32)
+        pts2n = ((pts2 - (le + re) * 0.5) @ R.T) / ipd
+        d = lambda a, b: float(np.linalg.norm(pts2n[a] - pts2n[b]))
+        feats = np.array([
+            d(35, 39), d(89, 93), d(39, 89),
+            d(72, 86), d(83, 85),
+            d(52, 61), d(86, 62), d(86, 0),
+            d(1, 17), d(9, 25),
+        ], dtype=np.float32)
+    else:
+        ang = -math.atan2(float(eye_vec[1]), float(eye_vec[0]))
+        R = np.array([[math.cos(ang), -math.sin(ang)], [math.sin(ang), math.cos(ang)]], dtype=np.float32)
+        k2n = ((kps_arr - (le + re) * 0.5) @ R.T) / ipd
+        nose_mid_y = float(k2n[2][1])
+        mouth_w = float(np.linalg.norm(k2n[4] - k2n[3]))
+        mouth_y = float((k2n[3][1] + k2n[4][1]) * 0.5)
+        feats = np.array([
+            nose_mid_y,
+            mouth_y - nose_mid_y,
+            mouth_w,
+            float(k2n[2][0]),
+        ], dtype=np.float32)
+
+    if aligned_gray is None and bgr_img is not None:
+        try:
+            fa = globals().get("_face_align")
+            if fa is None:
+                from insightface.utils import face_align as fa
+            ac = fa.norm_crop(bgr_img, kps_arr, image_size=112)
+            aligned_gray = cv2.cvtColor(ac, cv2.COLOR_BGR2GRAY)
+        except Exception:
+            aligned_gray = None
+
+    part_sg = None
+    if aligned_gray is not None and aligned_gray.size > 0:
+        ag = aligned_gray if aligned_gray.shape[:2] == (112, 112) else cv2.resize(aligned_gray, (112, 112))
+        e_sg = _part_signed_grad(ag[18:56, 14:98], (14, 8))
+        n_sg = _part_signed_grad(ag[40:78, 32:80], (10, 10))
+        m_sg = _part_signed_grad(ag[72:102, 24:88], (12, 8))
+        if e_sg is not None and n_sg is not None and m_sg is not None:
+            part_sg = {"eyes": e_sg, "nose": n_sg, "mouth": m_sg}
+
+    return {
+        "pts2": pts2n,
+        "pts3": pts3,
+        "feats": feats,
+        "part_sg": part_sg,
+        "yaw": float(yaw or 0.0),
+        "pitch": float(pitch or 0.0),
+    }
+
+
+def _kabsch_3d_rms(A: np.ndarray, B: np.ndarray) -> float:
+    H = A.T @ B
+    U, _, Vt = np.linalg.svd(H)
+    R = Vt.T @ U.T
+    if np.linalg.det(R) < 0:
+        Vt[-1, :] *= -1
+        R = Vt.T @ U.T
+    aligned = A @ R.T
+    return float(np.sqrt(np.mean(np.sum((aligned - B) ** 2, axis=1))))
 
 def evaluate_stage1_geometry(face, gray: np.ndarray | None = None) -> dict[str, Any]:
     """Этап 1: проверка ключевых точек (глаза, нос, рот), IPD и геометрии лица."""
@@ -390,6 +503,7 @@ class FaceMatcher:
         ipds: list[float] = []
         geometry_ok_count = 0
         pad_samples_raw: list[dict[str, Any]] = []
+        geom_signatures: list[dict[str, Any]] = []
 
         main_bbox: tuple | None = None
         best_q = -1.0
@@ -461,6 +575,9 @@ class FaceMatcher:
                         ipds.append(float(geom["ipd_px"]))
                     if geom["landmarks_valid"] and geom["parts_visible"]:
                         geometry_ok_count += 1
+                        gsig = extract_geometry_signature(chosen, bgr_img=frame)
+                        if gsig is not None:
+                            geom_signatures.append(gsig)
                     if geom["yaw"] is not None:
                         poses.append((geom["yaw"], geom["pitch"], geom["roll"]))
                     occlusions.append(float(geom["occlusion"]))
@@ -716,7 +833,106 @@ class FaceMatcher:
             frame_face_candidates=frame_face_candidates,
             pad_samples=pad_samples,
             fps=fps,
+            geom_signatures=geom_signatures,
         )
+
+
+    def match_geometry_to_reference(self, vid_res: VideoAnalysis, ref_res: VideoAnalysis) -> dict[str, Any]:
+        """Сравнивает 1:1 глаза (с бровями), нос, рот и 3D/2D-геометрию между видео и эталоном."""
+        if not ref_res.geom_signatures or not vid_res.geom_signatures:
+            return {
+                "score": None,
+                "status": "not_evaluable",
+                "eye_score": None,
+                "nose_score": None,
+                "mouth_score": None,
+                "mismatched_parts": [],
+            }
+        g_ref = ref_res.geom_signatures[0]
+        pose_sorted = sorted(
+            vid_res.geom_signatures,
+            key=lambda g: abs(g["yaw"] - g_ref["yaw"]) + 1.2 * abs(g["pitch"] - g_ref["pitch"]),
+        )[:20]
+
+        top_geom = pose_sorted[:5]
+        med_feats = np.median(np.stack([g["feats"] for g in top_geom], axis=0), axis=0)
+        fdiff = float(np.mean(np.abs(g_ref["feats"] - med_feats) / np.maximum(np.abs(g_ref["feats"]), 0.15)))
+
+        rms_3d = None
+        if g_ref["pts3"] is not None:
+            cand3 = [_kabsch_3d_rms(g["pts3"], g_ref["pts3"]) for g in top_geom if g["pts3"] is not None]
+            if cand3:
+                rms_3d = float(min(cand3))
+
+        eye_geom = nose_geom = mouth_geom = None
+        if g_ref["pts2"] is not None and all(g["pts2"] is not None for g in top_geom):
+            med_2d = np.median(np.stack([g["pts2"] for g in top_geom], axis=0), axis=0)
+            eye_idx = np.r_[33:43, 87:97]
+            eye_d = float(np.sqrt(np.mean(np.sum((g_ref["pts2"][eye_idx] - med_2d[eye_idx]) ** 2, axis=1))))
+            nose_d = float(np.sqrt(np.mean(np.sum((g_ref["pts2"][72:87] - med_2d[72:87]) ** 2, axis=1))))
+            mouth_d = float(np.sqrt(np.mean(np.sum((g_ref["pts2"][52:72] - med_2d[52:72]) ** 2, axis=1))))
+            eye_f = float(np.mean(np.abs(g_ref["feats"][:3] - med_feats[:3]) / np.maximum(g_ref["feats"][:3], 0.15)))
+            nose_f = float(np.mean(np.abs(g_ref["feats"][3:5] - med_feats[3:5]) / np.maximum(g_ref["feats"][3:5], 0.15)))
+            mouth_f = float(np.mean(np.abs(g_ref["feats"][5:8] - med_feats[5:8]) / np.maximum(g_ref["feats"][5:8], 0.15)))
+            eye_geom = max(0.0, min(1.0, 1.0 - (eye_d / 0.11) * 0.60 - (eye_f / 0.16) * 0.40))
+            nose_geom = max(0.0, min(1.0, 1.0 - (nose_d / 0.17) * 0.60 - (nose_f / 0.18) * 0.40))
+            mouth_geom = max(0.0, min(1.0, 1.0 - (mouth_d / 0.19) * 0.60 - (mouth_f / 0.18) * 0.40))
+
+        if rms_3d is not None:
+            dist = 0.55 * (rms_3d / 0.178) + 0.45 * (fdiff / 0.059)
+            geom_score = max(0.0, min(1.0, 1.0 - max(0.0, dist - 0.30) * 0.68))
+        else:
+            geom_score = max(0.0, min(1.0, 1.0 - fdiff * 2.8))
+
+        ref_sg = g_ref.get("part_sg")
+        sg_cands = [g["part_sg"] for g in pose_sorted if g.get("part_sg") is not None]
+        if ref_sg is not None and sg_cands:
+            best_tuple = None
+            best_total = -1.0
+            for csg in sg_cands:
+                se = float(max(0.0, min(1.0, float(np.dot(ref_sg["eyes"], csg["eyes"])))))
+                sn = float(max(0.0, min(1.0, float(np.dot(ref_sg["nose"], csg["nose"])))))
+                sm = float(max(0.0, min(1.0, float(np.dot(ref_sg["mouth"], csg["mouth"])))))
+                tot = 0.55 * se + 0.25 * sn + 0.20 * sm
+                if tot > best_total:
+                    best_total = tot
+                    best_tuple = (se, sn, sm)
+            se, sn, sm = best_tuple
+            score = round(max(0.0, min(1.0, 0.94 * best_total + 0.06 * geom_score)), 3)
+            eye_score = round(0.92 * se + 0.08 * eye_geom, 3) if eye_geom is not None else round(se, 3)
+            nose_score = round(0.92 * sn + 0.08 * nose_geom, 3) if nose_geom is not None else round(sn, 3)
+            mouth_score = round(0.92 * sm + 0.08 * mouth_geom, 3) if mouth_geom is not None else round(sm, 3)
+            mismatched = []
+            if eye_score < 0.58:
+                mismatched.append("eyes")
+            if nose_score < 0.62:
+                mismatched.append("nose")
+            if mouth_score < 0.48:
+                mismatched.append("mouth")
+        else:
+            score = round(geom_score, 3)
+            eye_score = round(eye_geom, 3) if eye_geom is not None else None
+            nose_score = round(nose_geom, 3) if nose_geom is not None else None
+            mouth_score = round(mouth_geom, 3) if mouth_geom is not None else None
+            mismatched = []
+            if eye_score is not None and eye_score < 0.56:
+                mismatched.append("eyes")
+            if nose_score is not None and nose_score < 0.56:
+                mismatched.append("nose")
+            if mouth_score is not None and mouth_score < 0.56:
+                mismatched.append("mouth")
+
+        status = "fail" if (score < GEOMETRY_MATCH_WARN or len(mismatched) >= 2) else ("pass" if score >= GEOMETRY_MATCH_PASS else "warning")
+        return {
+            "score": score,
+            "status": status,
+            "eye_score": eye_score,
+            "nose_score": nose_score,
+            "mouth_score": mouth_score,
+            "rms_3d": round(rms_3d, 4) if rms_3d is not None else None,
+            "feat_diff": round(fdiff, 4),
+            "mismatched_parts": mismatched,
+        }
 
     def match_video_to_reference(self, vid_res: VideoAnalysis, ref_embedding: list[float]) -> float:
         """1:1 сходство по top-5 лучшим кадрам (только среди кандидатов Stage 1 при их наличии)."""
@@ -888,6 +1104,7 @@ class FaceMatcher:
         else:
             overall = "pass"
 
+        ref_sig = extract_geometry_signature(face, bgr_img=img)
         emb = _norm_vec(face)
         return VideoAnalysis(
             video_path=str(path),
@@ -896,6 +1113,7 @@ class FaceMatcher:
             embedding=emb.tolist() if emb is not None else None,
             overall_quality=overall,
             reason_codes=reason_codes,
+            geom_signatures=[ref_sig] if ref_sig is not None else [],
         )
 
     def extract_frame_with_bbox(self, video_path: str | Path, frame_idx: int = 0) -> tuple[np.ndarray | None, dict | None]:

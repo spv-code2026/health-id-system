@@ -30,6 +30,14 @@ type VerifyResult = {
   reason_codes: string[];
   match_score: number | null;
   threshold: number;
+  geometry_match?: {
+    score: number | null;
+    status: string;
+    eye_score: number | null;
+    nose_score: number | null;
+    mouth_score: number | null;
+    mismatched_parts?: string[];
+  };
   liveness: {
     status: string;
     score?: number | null;
@@ -581,15 +589,34 @@ function VerifyResultView({ result }: { result: VerifyResult }) {
         {(() => {
           const ipd = result.quality_checks.find((q) => q.name === "interpupillary_distance");
           const geom = result.quality_checks.find((q) => q.name === "landmark_geometry");
-          const s1ok = geom?.status === "pass" && ipd?.status !== "fail";
-          const s1fail = geom?.status === "fail" || ipd?.status === "fail";
+          const gm = result.geometry_match;
+          const gmCheck = result.quality_checks.find((q) => q.name === "geometry_match");
+          const gmStatus = gm?.status || gmCheck?.status;
+          const gmScore = gm?.score ?? gmCheck?.value ?? null;
+          const s1fail = geom?.status === "fail" || ipd?.status === "fail" || gmStatus === "fail";
+          const s1warn = !s1fail && (geom?.status === "warning" || ipd?.status === "warning" || gmStatus === "warning");
+          const partMap: Record<string, string> = { eyes: "глаза", nose: "нос", mouth: "рот" };
+          const badParts = (gm?.mismatched_parts || []).map((p) => partMap[p] || p);
           return (
             <div className={cn(
-              "rounded-lg border px-4 py-2.5 flex items-center justify-between",
-              s1fail ? "border-red-500/30 bg-red-500/10 text-red-300" : s1ok ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300" : "border-amber-500/30 bg-amber-500/10 text-amber-300"
+              "rounded-lg border px-4 py-2.5 space-y-1",
+              s1fail ? "border-red-500/30 bg-red-500/10 text-red-300" : s1warn ? "border-amber-500/30 bg-amber-500/10 text-amber-300" : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
             )}>
-              <span>1. Глаза, нос, рот и IPD</span>
-              <span className="font-mono font-semibold">{ipd?.value != null ? `${ipd.value.toFixed(0)} px` : "—"}</span>
+              <div className="flex items-center justify-between">
+                <span>1. Глаза, нос, рот (1:1)</span>
+                <span className="font-mono font-semibold">
+                  {gmScore != null ? `${gmScore.toFixed(2)}` : "—"}
+                  {ipd?.value != null ? ` · IPD ${ipd.value.toFixed(0)}px` : ""}
+                </span>
+              </div>
+              {gm && (gm.eye_score != null || gm.nose_score != null || gm.mouth_score != null) && (
+                <div className="text-[11px] opacity-85 font-mono flex flex-wrap gap-x-2">
+                  {gm.eye_score != null && <span>глаза:{gm.eye_score.toFixed(2)}</span>}
+                  {gm.nose_score != null && <span>нос:{gm.nose_score.toFixed(2)}</span>}
+                  {gm.mouth_score != null && <span>рот:{gm.mouth_score.toFixed(2)}</span>}
+                  {s1fail && badParts.length > 0 && <span>· не совп: {badParts.join(", ")}</span>}
+                </div>
+              )}
             </div>
           );
         })()}

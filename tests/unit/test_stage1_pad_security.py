@@ -145,3 +145,62 @@ def test_bezel_detector_catches_device_frame() -> None:
     score, hits = _bezel_score(ctx, [45, 35, 115, 125])
     assert hits >= 3
     assert score < 0.70
+
+
+def test_geometry_match_distinguishes_faces() -> None:
+    from app.contours.identity.face_matcher import FaceMatcher, VideoAnalysis, extract_geometry_signature
+
+    rng = np.random.default_rng(42)
+    base3d = rng.normal(size=(68, 3)).astype(np.float32)
+    other3d = rng.normal(size=(68, 3)).astype(np.float32)
+    kps_same = np.array([[100, 100], [160, 100], [130, 130], [110, 160], [150, 160]], dtype=np.float32)
+    kps_diff = np.array([[100, 100], [160, 100], [130, 148], [98, 178], [162, 178]], dtype=np.float32)
+
+    s_ref = extract_geometry_signature(SimpleNamespace(kps=kps_same, landmark_3d_68=base3d, landmark_2d_106=None))
+    s_same = extract_geometry_signature(SimpleNamespace(kps=kps_same, landmark_3d_68=base3d * 1.02, landmark_2d_106=None))
+    s_diff = extract_geometry_signature(SimpleNamespace(kps=kps_diff, landmark_3d_68=other3d, landmark_2d_106=None))
+
+    fm = FaceMatcher.__new__(FaceMatcher)
+    ref_va = VideoAnalysis(video_path="r.jpg", total_frames=1, sampled_frames=1, faces_detected=1, geom_signatures=[s_ref])
+    same_va = VideoAnalysis(video_path="s.mp4", total_frames=1, sampled_frames=1, faces_detected=1, geom_signatures=[s_same])
+    diff_va = VideoAnalysis(video_path="d.mp4", total_frames=1, sampled_frames=1, faces_detected=1, geom_signatures=[s_diff])
+
+    r_same = fm.match_geometry_to_reference(same_va, ref_va)
+    r_diff = fm.match_geometry_to_reference(diff_va, ref_va)
+    assert r_same["status"] == "pass" and r_same["score"] >= 0.85
+    assert r_diff["status"] == "fail" and r_diff["score"] < 0.40
+
+
+def test_geometry_part_sg_and_fallback():
+    import numpy as np
+    from app.contours.identity.face_matcher import FaceMatcher, VideoAnalysis, extract_geometry_signature
+
+    class _MinFace:
+        def __init__(self, kps):
+            self.kps = kps
+            self.landmark_2d_106 = None
+            self.landmark_3d_68 = None
+            self.pose = [0.0, 0.0, 0.0]
+
+    kps = np.array([[40, 40], [72, 40], [56, 60], [44, 82], [68, 82]], dtype=np.float32)
+    rng = np.random.default_rng(42)
+    g1 = np.zeros((112, 112), dtype=np.uint8)
+    g1[25:45, 25:87] = 180
+    g1[50:72, 46:66] = 120
+    g1[80:95, 36:76] = 210
+
+    g2 = rng.integers(0, 255, size=(112, 112), dtype=np.uint8)
+    sig_same = extract_geometry_signature(_MinFace(kps), aligned_gray=g1)
+    sig_diff = extract_geometry_signature(_MinFace(kps), aligned_gray=g2)
+    assert sig_same is not None and sig_same["part_sg"] is not None
+
+    matcher = FaceMatcher()
+    res_same = matcher.match_geometry_to_reference(
+        VideoAnalysis(video_path="a", total_frames=1, sampled_frames=1, faces_detected=1, geom_signatures=[sig_same]), VideoAnalysis(video_path="b", total_frames=1, sampled_frames=1, faces_detected=1, geom_signatures=[sig_same])
+    )
+    res_diff = matcher.match_geometry_to_reference(
+        VideoAnalysis(video_path="a", total_frames=1, sampled_frames=1, faces_detected=1, geom_signatures=[sig_diff]), VideoAnalysis(video_path="b", total_frames=1, sampled_frames=1, faces_detected=1, geom_signatures=[sig_same])
+    )
+    assert res_same["status"] == "pass" and res_same["score"] >= 0.95
+    assert res_diff["status"] == "fail" and res_diff["score"] < 0.40
+    assert len(res_diff["mismatched_parts"]) >= 2
