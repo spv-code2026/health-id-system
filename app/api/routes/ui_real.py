@@ -4,14 +4,16 @@ from __future__ import annotations
 import json
 
 import pandas as pd
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import Request, APIRouter, Depends, HTTPException
 from starlette.concurrency import run_in_threadpool
 
 from app.api.routes.ui_verify import _persist_ui_result
 from app.config import settings
 from app.contours.identity.pipeline import execute_1to1_pipeline, read_image_b64
 from app.security.auth import Actor, get_actor
-from app.security.hardening import safe_resolve_under
+from app.security.hardening import get_client_ip, ml_guard, verify_rate_limiter, safe_resolve_under
+
+from fastapi.responses import FileResponse
 
 router = APIRouter(prefix="/api/v1/ui/real", tags=["ui-real"])
 
@@ -80,8 +82,17 @@ async def list_videos_fast(_: Actor = Depends(get_actor)):
     return {"items": items, "total": len(items)}
 
 
+@router.get("/video/{video_id}")
+async def get_archive_video(video_id: str, _: Actor = Depends(get_actor)):
+    """Безопасная выдача видео из архива для предпросмотра в UI."""
+    vid_path = safe_resolve_under(VIDEOS, str(video_id))
+    if not vid_path.exists():
+        raise HTTPException(404, "video not found")
+    return FileResponse(vid_path, media_type="video/mp4", filename=vid_path.name)
+
+
 @router.post("/verify")
-async def verify_from_archive(body: dict, actor: Actor = Depends(get_actor)):
+async def verify_from_archive(request: Request, body: dict, actor: Actor = Depends(get_actor)):
     """Строго 1:1 проверка: эталон subject_ref vs выбранное video_id с записью в PostgreSQL."""
     if actor.role not in {"intake", "admin", "researcher"}:
         raise HTTPException(403, "role not allowed")
@@ -98,7 +109,9 @@ async def verify_from_archive(body: dict, actor: Actor = Depends(get_actor)):
     if not vid_path.exists():
         raise HTTPException(404, "video not found")
 
-    out = await run_in_threadpool(execute_1to1_pipeline, vid_path, ref_path)
+    verify_rate_limiter.check(f"verify:{get_client_ip(request)}")
+    async with ml_guard.acquire():
+        out = await run_in_threadpool(execute_1to1_pipeline, vid_path, ref_path)
     sid = await _persist_ui_result(actor, str(subject_ref), out, source="archive")
 
     emp = next((e for e in _load_employees() if e["subject_ref"] == subject_ref), None)

@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pandas as pd
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
@@ -15,7 +15,7 @@ from app.contours.identity.pipeline import execute_1to1_pipeline
 from app.contours.identity.session_store import store
 from app.security.audit import AuditEvent, audit
 from app.security.auth import Actor, get_actor
-from app.security.hardening import read_upload_limited, safe_resolve_under, validate_media_magic
+from app.security.hardening import get_client_ip, ml_guard, read_upload_limited, safe_resolve_under, validate_media_magic, verify_rate_limiter
 from app.security.retention import RetentionClass, retention_store
 
 router = APIRouter(prefix="/api/v1/ui/verify", tags=["ui-verify"])
@@ -58,24 +58,37 @@ async def _persist_ui_result(actor: Actor, ref_label: str, out: dict, source: st
 
 @router.post("/upload")
 async def verify_upload(
-    video: UploadFile = File(...),
+    request: Request,
+    video: UploadFile | None = File(default=None),
+    video_id: str | None = Form(default=None),
     reference: UploadFile | None = File(default=None),
     subject_ref: str | None = Form(default=None),
     actor: Actor = Depends(get_actor),
 ):
     if actor.role not in {"intake", "admin", "researcher"}:
         raise HTTPException(403, "role not allowed")
+    verify_rate_limiter.check(f"verify:{get_client_ip(request)}")
+    if video is None and not video_id:
+        raise HTTPException(422, "Требуется видео: загрузите файл, запишите с камеры или выберите видео из датасета")
     if reference is None and not subject_ref:
         raise HTTPException(422, "Требуется эталон: загрузите фото (reference) или выберите субъекта (subject_ref)")
 
     ref_tmp: str | None = None
     vid_tmp: str | None = None
     try:
-        vid_bytes = await read_upload_limited(video)
-        validate_media_magic(vid_bytes, "video")
-        with tempfile.NamedTemporaryFile(suffix=Path(video.filename or "vid.mp4").suffix or ".mp4", delete=False) as fv:
-            fv.write(vid_bytes)
-            vid_tmp = fv.name
+        if video is not None:
+            vid_bytes = await read_upload_limited(video)
+            validate_media_magic(vid_bytes, "video")
+            with tempfile.NamedTemporaryFile(suffix=Path(video.filename or "vid.mp4").suffix or ".mp4", delete=False) as fv:
+                fv.write(vid_bytes)
+                vid_tmp = fv.name
+            vid_path = Path(vid_tmp)
+            source = "upload"
+        else:
+            vid_path = safe_resolve_under(VIDEOS, str(video_id))
+            if not vid_path.exists():
+                raise HTTPException(404, f"Видео {video_id} не найдено")
+            source = "dataset"
 
         if reference is not None:
             ref_bytes = await read_upload_limited(reference, max_bytes=20 * 1024 * 1024)
@@ -91,16 +104,18 @@ async def verify_upload(
                 raise HTTPException(404, f"Эталон {subject_ref} не найден")
             ref_label = str(subject_ref)
 
-        out = await run_in_threadpool(execute_1to1_pipeline, Path(vid_tmp), ref_path)
+        async with ml_guard.acquire():
+            out = await run_in_threadpool(execute_1to1_pipeline, vid_path, ref_path)
     finally:
         if ref_tmp:
             Path(ref_tmp).unlink(missing_ok=True)
         if vid_tmp:
             Path(vid_tmp).unlink(missing_ok=True)
-        await retention_store.aregister(RetentionClass.RAW_MEDIA, immediate_deleted=True)
+        if vid_tmp or ref_tmp:
+            await retention_store.aregister(RetentionClass.RAW_MEDIA, immediate_deleted=True)
 
-    sid = await _persist_ui_result(actor, ref_label, out, source="upload")
-    return {**out, "verification_session_id": sid, "subject_ref": subject_ref}
+    sid = await _persist_ui_result(actor, ref_label, out, source=source)
+    return {**out, "verification_session_id": sid, "subject_ref": subject_ref, "video_id": video_id}
 
 
 @router.get("/references")

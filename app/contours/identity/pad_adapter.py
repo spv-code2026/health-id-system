@@ -322,7 +322,7 @@ class PadAdapter:
         }
 
         # Жёсткие детекторы подмены (Fail-Closed)
-        if len(samples) >= 3 and dyn["prop_std"] < 0.0075 and dyn["eye_luma_std"] < 0.016 and pose_span < 2.5:
+        if len(samples) >= 3 and dyn["prop_std"] < 0.012 and dyn["eye_luma_std"] < 0.018 and pose_span < 2.5:
             score = round(min(0.24, 0.4 * dyn["motion_score"] + 0.3 * moire_score + 0.3 * bezel_score), 3)
             return PadResult(
                 status="fail",

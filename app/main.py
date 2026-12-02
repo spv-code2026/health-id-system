@@ -23,7 +23,7 @@ from app.config import settings
 from app.contours.identity.face_matcher import get_shared_matcher
 from app.contours.identity.session_store import VerificationSessionModel  # noqa: F401
 from app.security.audit import AuditEventModel  # noqa: F401
-from app.security.hardening import SecurityHeadersMiddleware
+from app.security.hardening import GlobalApiRateLimitMiddleware, SecurityHeadersMiddleware
 from app.security.retention import RetentionItemModel, ReviewEvidenceModel, retention_store  # noqa: F401
 
 
@@ -106,6 +106,7 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
         docs_url="/docs" if settings.environment != "production" else None,
     )
+    app.add_middleware(GlobalApiRateLimitMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(
         CORSMiddleware,

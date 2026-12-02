@@ -47,6 +47,33 @@ def extract_preview_with_bbox(matcher: FaceMatcher, video_path: Path) -> str | N
         cap.release()
 
 
+def _summarize_reference_quality(ref_checks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Оценка пригодности эталонного фото (Enrollment Quality Gate)."""
+    issue_map = {
+        "blur": "high_blur",
+        "interpupillary_distance": "ipd_too_small",
+        "resolution": "low_resolution",
+        "lighting": "lighting_poor",
+        "head_pose": "head_pose_out_of_range",
+        "landmark_geometry": "landmark_geometry_failed",
+    }
+    issues: list[str] = []
+    worst = "pass"
+    for chk in ref_checks:
+        st = chk.get("status")
+        if st in {"fail", "warning"}:
+            code = issue_map.get(str(chk.get("name")), str(chk.get("name")))
+            if code not in issues:
+                issues.append(code)
+            if st == "fail":
+                worst = "fail"
+            elif worst != "fail":
+                worst = "warning"
+    if not ref_checks:
+        worst = "not_evaluable"
+    return {"status": worst, "issues": issues}
+
+
 def execute_1to1_pipeline(video_path: Path, ref_path: Path) -> dict[str, Any]:
     """Синхронный инференс 1:1 (вызывается через run_in_threadpool)."""
     t0 = time.perf_counter()
@@ -57,6 +84,8 @@ def execute_1to1_pipeline(video_path: Path, ref_path: Path) -> dict[str, Any]:
     require_pad = settings.environment == "production"
 
     ref_res = m.analyze_image(ref_path)
+    ref_checks = [c.to_dict() for c in ref_res.quality_checks]
+    ref_quality_summary = _summarize_reference_quality(ref_checks)
     if ref_res.embedding is None:
         routed = DecisionRouter().route(RouterInput(reference_available=False, require_pad=require_pad))
         return {
@@ -66,7 +95,8 @@ def execute_1to1_pipeline(video_path: Path, ref_path: Path) -> dict[str, Any]:
             "threshold": MATCH_THRESHOLD,
             "decision": "not_evaluable",
             "quality_checks": [],
-            "reference_quality": [c.to_dict() for c in ref_res.quality_checks],
+            "reference_quality": ref_checks,
+        "reference_quality_summary": ref_quality_summary,
             "liveness": {"score": None, "status": "not_evaluable", "method": "passive_temporal_pad_v1"},
             "reference_preview": ref_preview,
             "video_preview": None,
@@ -108,7 +138,8 @@ def execute_1to1_pipeline(video_path: Path, ref_path: Path) -> dict[str, Any]:
             "threshold": MATCH_THRESHOLD,
             "decision": "not_evaluable",
             "quality_checks": vid_checks,
-            "reference_quality": [c.to_dict() for c in ref_res.quality_checks],
+            "reference_quality": ref_checks,
+        "reference_quality_summary": ref_quality_summary,
             "liveness": liveness_payload,
             "reference_preview": ref_preview,
             "video_preview": video_preview,
@@ -176,7 +207,8 @@ def execute_1to1_pipeline(video_path: Path, ref_path: Path) -> dict[str, Any]:
         "decision": decision,
         "geometry_match": geom_match,
         "quality_checks": vid_checks,
-        "reference_quality": [c.to_dict() for c in ref_res.quality_checks],
+        "reference_quality": ref_checks,
+        "reference_quality_summary": ref_quality_summary,
         "liveness": liveness_payload,
         "reference_preview": ref_preview,
         "video_preview": video_preview,
