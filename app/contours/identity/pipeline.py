@@ -30,7 +30,7 @@ def extract_preview_with_bbox(matcher: FaceMatcher, video_path: Path) -> str | N
             ret, frame = cap.read()
             if not ret:
                 break
-            faces = matcher._app.get(frame)
+            faces = matcher.detect_faces(frame)
             if faces:
                 f = max(faces, key=lambda x: (x.bbox[2] - x.bbox[0]) * (x.bbox[3] - x.bbox[1]))
                 x1, y1, x2, y2 = [int(v) for v in f.bbox]

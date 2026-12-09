@@ -37,7 +37,7 @@ REVIEW_STATUS_MAPPING = {
 
 def compute_config_snapshot_hash() -> str:
     snapshot = {
-        "algorithm_version": "face_buffalo_l_v1",
+        "algorithm_version": "face_yunet_sface_v1",
         "quality_profile": "identity_v1",
         "match_threshold": MATCH_THRESHOLD,
         "match_borderline_low": MATCH_BORDERLINE_LOW,

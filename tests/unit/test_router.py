@@ -32,7 +32,7 @@ def test_not_verified_low_match():
 def test_manual_review_borderline():
     r = DecisionRouter().route(RouterInput(
         quality_checks=_q(),
-        match_score=0.25,
+        match_score=0.40,
         pad_status="pass",
     ))
     assert r.status == "manual_review"

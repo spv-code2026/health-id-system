@@ -9,9 +9,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
-MATCH_THRESHOLD = 0.31
-MATCH_BORDERLINE_LOW = 0.20
-MATCH_BORDERLINE_HIGH = 0.31
+MATCH_THRESHOLD = 0.45
+MATCH_BORDERLINE_LOW = 0.35
+MATCH_BORDERLINE_HIGH = 0.45
 
 QUALITY_CRITICAL_CHECKS = {"face_presence", "resolution", "multiple_faces", "landmark_geometry"}
 FACE_PRESENCE_CRITICAL = 0.50
@@ -92,7 +92,7 @@ class DecisionRouter:
 
         if inp.match_score >= MATCH_BORDERLINE_HIGH:
             warnings = [c["name"] for c in inp.quality_checks if c.get("status") == "warning"]
-            if warnings and inp.match_score < 0.45:
+            if warnings and inp.match_score < 0.49:
                 reasons.append("quality_low")
                 return RouterOutput("manual_review", reasons, True)
             return RouterOutput("verified", [], False)

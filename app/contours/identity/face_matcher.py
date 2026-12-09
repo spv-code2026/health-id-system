@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import math
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -219,11 +220,9 @@ def extract_geometry_signature(
 
     if aligned_gray is None and bgr_img is not None:
         try:
-            fa = globals().get("_face_align")
-            if fa is None:
-                from insightface.utils import face_align as fa
-            ac = fa.norm_crop(bgr_img, kps_arr, image_size=112)
-            aligned_gray = cv2.cvtColor(ac, cv2.COLOR_BGR2GRAY)
+            ac = _norm_crop_112(bgr_img, kps_arr)
+            if ac is not None:
+                aligned_gray = cv2.cvtColor(ac, cv2.COLOR_BGR2GRAY)
         except Exception:
             aligned_gray = None
 
@@ -443,31 +442,112 @@ def _extract_pad_sample(
     }
 
 
+
+_ARCFACE_DST_112 = np.array(
+    [
+        [38.2946, 51.6963],
+        [73.5318, 51.5014],
+        [56.0252, 71.7366],
+        [41.5493, 92.3655],
+        [70.7299, 92.2041],
+    ],
+    dtype=np.float32,
+)
+
+
+def _norm_crop_112(bgr_img: np.ndarray, kps_arr: np.ndarray) -> np.ndarray | None:
+    if bgr_img is None or kps_arr is None or len(kps_arr) < 5:
+        return None
+    src = np.asarray(kps_arr[:5], dtype=np.float32)
+    M, _ = cv2.estimateAffinePartial2D(src, _ARCFACE_DST_112, method=cv2.LMEDS)
+    if M is None:
+        return None
+    return cv2.warpAffine(bgr_img, M, (112, 112), borderValue=0.0)
+
+
+@dataclass
+class DetectedFace:
+    bbox: np.ndarray
+    kps: np.ndarray
+    det_score: float
+    normed_embedding: np.ndarray
+    embedding: np.ndarray
+
+
+class _OpenCVFaceAdapter:
+    """Thread-safe обёртка над OpenCV YuNet (MIT) + SFace (Apache 2.0)."""
+
+    def __init__(self, yunet_path: Path, sface_path: Path, det_size: tuple[int, int] = (640, 640)) -> None:
+        self._lock = threading.Lock()
+        self._detector = cv2.FaceDetectorYN.create(
+            str(yunet_path),
+            "",
+            det_size,
+            score_threshold=0.45,
+            nms_threshold=0.30,
+            top_k=5000,
+        )
+        self._recognizer = cv2.FaceRecognizerSF.create(str(sface_path), "")
+
+    def get(self, frame: np.ndarray) -> list[DetectedFace]:
+        if frame is None or frame.size == 0:
+            return []
+        h, w = frame.shape[:2]
+        if h < 16 or w < 16:
+            return []
+        with self._lock:
+            self._detector.setInputSize((w, h))
+            _, raw_faces = self._detector.detect(frame)
+            if raw_faces is None or len(raw_faces) == 0:
+                return []
+            results: list[DetectedFace] = []
+            for row in raw_faces:
+                x, y, bw, bh = float(row[0]), float(row[1]), float(row[2]), float(row[3])
+                bbox = np.array([x, y, x + bw, y + bh], dtype=np.float32)
+                kps = np.asarray(row[4:14], dtype=np.float32).reshape(5, 2)
+                det_score = float(row[14])
+                aligned = self._recognizer.alignCrop(frame, row)
+                feat = self._recognizer.feature(aligned).ravel().astype(np.float32)
+                norm = float(np.linalg.norm(feat))
+                if norm > 0:
+                    feat = feat / norm
+                results.append(
+                    DetectedFace(
+                        bbox=bbox,
+                        kps=kps,
+                        det_score=det_score,
+                        normed_embedding=feat,
+                        embedding=feat,
+                    )
+                )
+            return results
+
+
 class FaceMatcher:
     def __init__(
         self,
         model_root: str | Path | None = None,
-        model_name: str = "buffalo_l",
+        model_name: str = "yunet_sface",
         providers: list[str] | None = None,
         det_size: tuple[int, int] = (640, 640),
     ) -> None:
-        try:
-            import onnxruntime as ort
-            if hasattr(ort, "preload_dlls"):
-                ort.preload_dlls()
-        except Exception:
-            pass
-        from insightface.app import FaceAnalysis
-
-        if providers is None:
-            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-
         resolved_root = Path(model_root) if model_root is not None else settings.resolved_models_dir
+        local_models = Path("models")
+
+        def _find_model(filename: str) -> Path:
+            for base in (resolved_root, local_models):
+                cand = base / filename
+                if cand.exists():
+                    return cand
+            raise FileNotFoundError(f"OpenCV model not found: {filename} in {resolved_root} or {local_models}")
+
+        yunet_path = _find_model("face_detection_yunet_2023mar.onnx")
+        sface_path = _find_model("face_recognition_sface_2021dec.onnx")
         self.model_name = model_name
-        self._app = FaceAnalysis(
-            name=model_name, root=str(resolved_root), providers=providers
-        )
-        self._app.prepare(ctx_id=0, det_size=det_size)
+        self._app = _OpenCVFaceAdapter(yunet_path=yunet_path, sface_path=sface_path, det_size=det_size)
+
+    def detect_faces(self, frame: np.ndarray) -> list[DetectedFace]:
+        return self._app.get(frame)
 
     def analyze_video(self, video_path: str | Path) -> VideoAnalysis:
         path = Path(video_path)
@@ -974,12 +1054,12 @@ class FaceMatcher:
         self,
         video_embedding: list[float],
         reference_embedding: list[float],
-        threshold: float = 0.31,
+        threshold: float = 0.45,
     ) -> dict[str, Any]:
         score = self.cosine_similarity(video_embedding, reference_embedding)
         if score >= threshold:
             decision = "verification_pass"
-        elif score >= threshold - 0.11:
+        elif score >= threshold - 0.10:
             decision = "manual_review"
         else:
             decision = "fail"

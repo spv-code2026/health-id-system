@@ -119,7 +119,7 @@ function SessionDetailContent() {
   const quality = r.quality_checks || [];
   const reasons: string[] = r.decision_reason_codes || [];
   const score = match.score ?? 0;
-  const threshold = 0.31;
+  const threshold = 0.45;
 
   return (
     <div className="p-8 space-y-6 max-w-6xl">
@@ -230,7 +230,7 @@ function SessionDetailContent() {
           <div className="flex justify-between text-xs text-slate-500 mt-2">
             <span>0.0</span>
             <span>0.20</span>
-            <span className="text-blue-400">0.31 (EER)</span>
+            <span className="text-blue-400">0.45 (SFace EER)</span>
             <span>1.0</span>
           </div>
         </div>

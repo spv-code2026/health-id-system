@@ -1068,7 +1068,7 @@ export default function VerifyPage() {
 
 function VerifyResultView({ result }: { result: VerifyResult }) {
   const score = result.match_score ?? 0;
-  const threshold = result.threshold ?? 0.31;
+  const threshold = result.threshold ?? 0.45;
 
   let title = "НЕ ОЦЕНИВАЕТСЯ";
   let sub = "Недостаточно данных или сбой проверки качества";

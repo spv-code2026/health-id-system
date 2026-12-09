@@ -68,7 +68,7 @@ def test_algorithm_versions_and_validation_reports() -> None:
     assert v.status_code == 200
     v_body = v.json()
     assert v_body["config_snapshot_hash"].startswith("sha256:")
-    assert v_body["thresholds"]["match_threshold"] == 0.31
+    assert v_body["thresholds"]["match_threshold"] == 0.45
 
     rep = client.get("/api/v1/validation/reports", headers=headers)
     assert rep.status_code == 200

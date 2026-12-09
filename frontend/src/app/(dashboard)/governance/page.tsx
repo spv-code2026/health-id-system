@@ -37,13 +37,13 @@ type ValidationReport = {
 const ADRS = [
   {
     id: "ADR-001",
-    title: "InsightFace buffalo_l",
+    title: "OpenCV YuNet (MIT) + SFace (Apache 2.0)",
     desc: "Выбор face matcher на основе EER 0.48% и открытой лицензии",
   },
   {
     id: "ADR-002",
-    title: "Порог 0.31 (не 0.62)",
-    desc: "Калибровка по V1: EER при 0.31, при 0.62 — высокий FRR",
+    title: "Порог 0.45 для SFace (коммерчески чистый стек)",
+    desc: "Откалибровано на реальном архиве ПрМО: чистый зазор между своим (min 0.55) и чужим (max 0.39)",
   },
   {
     id: "ADR-003",
@@ -143,9 +143,9 @@ export default function GovernancePage() {
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <Card icon={Scale} title="Карточка алгоритма (live)">
-          <p><b>Версия:</b> {cfg?.algorithm_version || "face_buffalo_l_v1"}</p>
+          <p><b>Версия:</b> {cfg?.algorithm_version || "face_yunet_sface_v1"}</p>
           <p><b>Профиль качества:</b> {cfg?.quality_profile || "identity_v1"}</p>
-          <p><b>Порог 1:1 (EER):</b> {cfg?.match_threshold ?? 0.31}</p>
+          <p><b>Порог 1:1 (EER):</b> {cfg?.match_threshold ?? 0.45}</p>
           {cfg?.config_snapshot_hash && (
             <p className="font-mono text-xs text-slate-500 pt-1">
               Hash: {cfg.config_snapshot_hash.slice(0, 16)}…
@@ -154,9 +154,9 @@ export default function GovernancePage() {
         </Card>
 
         <Card icon={Shield} title="Карточка модели">
-          <p><b>Модель:</b> InsightFace buffalo_l</p>
+          <p><b>Модель:</b> OpenCV YuNet (MIT) + SFace (Apache 2.0)</p>
           <p><b>Режим:</b> строго 1:1 верификация (1:N отключён по ТЗ §1.3)</p>
-          <p><b>Runtime:</b> onnxruntime-gpu 1.32, CUDA / TensorRT</p>
+          <p><b>Runtime:</b> OpenCV DNN 5.0 (Apache 2.0, коммерческое использование без ограничений)</p>
         </Card>
 
         <Card icon={Database} title="Политика хранения (Retention)">

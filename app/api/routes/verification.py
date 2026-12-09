@@ -95,7 +95,7 @@ async def complete_session(
             status=VerificationStatus.NOT_EVALUABLE,
             decision_reason_codes=["media_invalid"],
             algorithm_version="ukz17_v0.1.0",
-            model_versions={"matcher": "buffalo_l_v1", "pad": "not_connected"},
+            model_versions={"matcher": "yunet_sface_v1", "pad": "passive_temporal_pad_v1"},
             config_snapshot_hash=config_hash,
             review_required=False,
             trace_id=s.trace_id,
@@ -130,7 +130,7 @@ async def complete_session(
                 status=VerificationStatus.NOT_EVALUABLE,
                 decision_reason_codes=["reference_unavailable"],
                 algorithm_version="ukz17_v0.1.0",
-                model_versions={"matcher": "buffalo_l_v1", "pad": "not_connected"},
+                model_versions={"matcher": "yunet_sface_v1", "pad": "passive_temporal_pad_v1"},
                 config_snapshot_hash=config_hash,
                 review_required=False,
                 trace_id=s.trace_id,
@@ -219,10 +219,10 @@ async def get_algorithm_versions(actor: Actor = Depends(get_actor)):
     if actor.role not in {"auditor", "admin", "researcher", "intake"}:
         raise HTTPException(status_code=403, detail="role not allowed")
     return {
-        "algorithm_version": "face_buffalo_l_v1",
+        "algorithm_version": "face_yunet_sface_v1",
         "quality_profile": "identity_v1",
         "config_snapshot_hash": compute_config_snapshot_hash(),
-        "models": {"detector_matcher": "insightface_buffalo_l", "pad": "not_connected (not_evaluable)"},
+        "models": {"detector_matcher": "opencv_yunet_mit_sface_apache2", "pad": "passive_temporal_pad_v1"},
         "thresholds": {
             "match_threshold": MATCH_THRESHOLD,
             "match_borderline_low": MATCH_BORDERLINE_LOW,

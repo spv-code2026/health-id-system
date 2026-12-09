@@ -95,7 +95,7 @@ async def list_sessions(
             continue
         match_score = None
         reasons: list[str] = []
-        algo = "face_buffalo_l_v1"
+        algo = "face_yunet_sface_v1"
         if s.result:
             if s.result.get("match"):
                 match_score = s.result["match"].get("score")
@@ -284,7 +284,7 @@ async def seed_demo(actor: Actor = Depends(get_actor)):
 @router.get("/config")
 async def get_config(_: Actor = Depends(get_actor)):
     return {
-        "algorithm_version": "face_buffalo_l_v1",
+        "algorithm_version": "face_yunet_sface_v1",
         "quality_profile": "identity_v1",
         "config_snapshot_hash": compute_config_snapshot_hash(),
         "match_threshold": MATCH_THRESHOLD,

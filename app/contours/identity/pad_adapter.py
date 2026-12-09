@@ -152,6 +152,14 @@ def _planar_3d_parallax_score(samples: list[dict[str, Any]]) -> tuple[float | No
     return float(round(score, 3)), float(round(pose_span, 2))
 
 
+def _face_pixel_dynamics(samples: list[dict[str, Any]]) -> tuple[float, float]:
+    if len(samples) < 2:
+        return 0.0, 0.0
+    grays = [cv2.cvtColor(s["face_crop"], cv2.COLOR_BGR2GRAY).astype(np.float32) for s in samples]
+    diffs = [float(np.mean(np.abs(grays[i] - grays[i - 1]))) for i in range(1, len(grays))]
+    return round(float(np.median(diffs)), 3), round(float(np.max(diffs)), 3)
+
+
 def _nonrigid_dynamics_score(samples: list[dict[str, Any]]) -> dict[str, float]:
     """Измеряет живые нежёсткие микродвижения (глаза/нос/рот) и динамику яркости глаз."""
     ratios = []
@@ -306,12 +314,15 @@ class PadAdapter:
 
         dyn = _nonrigid_dynamics_score(samples)
         parallax_score, pose_span = _planar_3d_parallax_score(samples)
+        face_mad_med, face_mad_max = _face_pixel_dynamics(samples)
 
         signals = {
             "samples_count": len(samples),
             "motion_score": dyn["motion_score"],
             "prop_std": dyn["prop_std"],
             "eye_luma_std": dyn["eye_luma_std"],
+            "face_pixel_mad_med": face_mad_med,
+            "face_pixel_mad_max": face_mad_max,
             "pose_span_deg": pose_span,
             "parallax_score": parallax_score,
             "screen_moire_score": round(moire_score, 3),
@@ -322,7 +333,10 @@ class PadAdapter:
         }
 
         # Жёсткие детекторы подмены (Fail-Closed)
-        if len(samples) >= 3 and dyn["prop_std"] < 0.012 and dyn["eye_luma_std"] < 0.018 and pose_span < 2.5:
+        if len(samples) >= 3 and (
+            (dyn["prop_std"] < 0.012 and dyn["eye_luma_std"] < 0.018 and pose_span < 2.5)
+            or (face_mad_max < 8.5 and dyn["eye_luma_std"] < 0.055)
+        ):
             score = round(min(0.24, 0.4 * dyn["motion_score"] + 0.3 * moire_score + 0.3 * bezel_score), 3)
             return PadResult(
                 status="fail",
