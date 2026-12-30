@@ -43,3 +43,6 @@ __pycache__/
 *.pyc
 *.db
 .venv/
+
+# Local benchmark reports
+reports/

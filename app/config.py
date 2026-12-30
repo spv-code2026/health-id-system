@@ -15,7 +15,7 @@ class Settings(BaseSettings):
 
     config_dir: Path = Path("configs")
     data_dir: Path = Path("data/synthetic")
-    datasets_dir: Path = Path("/home/pavel/Стажировка/datasets/health_id")
+    datasets_dir: Path = Path("data/external_mount")
     models_dir: Path | None = None
 
     database_url: str | None = None
